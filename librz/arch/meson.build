@@ -388,6 +388,10 @@ if capstone_dep.version() == 'next'
   # isa sources
   arch_isa_sources += [
     'isa/riscv/riscv_il.c',
+    'isa/riscv/riscv_il_v.c',
+    'isa/riscv/riscv_il_v_base.c',
+    'isa/riscv/riscv_il_v_elem_ops.c',
+    'isa/riscv/riscv_il_lanewise.c',
     'isa/riscv/riscv_il_integer.c',
     'isa/riscv/riscv_il_m.c',
     'isa/riscv/riscv_il_a.c',
