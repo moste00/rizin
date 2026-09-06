@@ -105,6 +105,58 @@ bool test_rz_analysis_op_val() {
 	mu_end;
 }
 
+bool test_riscv_rvv_il_presence() {
+	static const ut8 instructions[][4] = {
+		{ 0x57, 0x01, 0x43, 0x02 }, // vadd.vv v2, v4, v6
+		{ 0x57, 0x01, 0x43, 0x00 }, // vadd.vv v2, v4, v6, v0.t
+		{ 0x57, 0x21, 0x62, 0xb6 }, // vmacc.vv v2, v4, v6
+		{ 0x57, 0x21, 0x62, 0xbe }, // vnmsac.vv v2, v4, v6
+		{ 0x57, 0x21, 0x62, 0xa6 }, // vmadd.vv v2, v4, v6
+		{ 0x57, 0x21, 0x62, 0xae }, // vnmsub.vv v2, v4, v6
+		{ 0x57, 0xa2, 0x21, 0x22 }, // vaaddu.vv v4, v2, v3
+		{ 0x57, 0xa2, 0x21, 0x26 }, // vaadd.vv v4, v2, v3
+		{ 0x57, 0xa2, 0x21, 0x2a }, // vasubu.vv v4, v2, v3
+		{ 0x57, 0xa2, 0x21, 0x2e }, // vasub.vv v4, v2, v3
+		{ 0x57, 0x82, 0x21, 0xaa }, // vssrl.vv v4, v2, v3
+		{ 0x57, 0x82, 0x21, 0xae }, // vssra.vv v4, v2, v3
+		{ 0x57, 0xb1, 0x40, 0x9e }, // vmv2r.v v2, v4
+		{ 0x57, 0xa1, 0x43, 0x4a }, // vsext.vf2 v2, v4
+		{ 0x57, 0x21, 0x43, 0xc2 }, // vwaddu.vv v2, v4, v6
+		{ 0x57, 0x21, 0x43, 0xc6 }, // vwadd.vv v2, v4, v6
+		{ 0x57, 0x21, 0x43, 0xca }, // vwsubu.vv v2, v4, v6
+		{ 0x57, 0x21, 0x43, 0xce }, // vwsub.vv v2, v4, v6
+		{ 0x57, 0x21, 0x43, 0xd2 }, // vwaddu.wv v2, v4, v6
+		{ 0x57, 0x21, 0x43, 0xd6 }, // vwadd.wv v2, v4, v6
+		{ 0x57, 0x21, 0x43, 0xda }, // vwsubu.wv v2, v4, v6
+		{ 0x57, 0x21, 0x43, 0xde }, // vwsub.wv v2, v4, v6
+		{ 0x57, 0x21, 0x43, 0xe2 }, // vwmulu.vv v2, v4, v6
+		{ 0x57, 0x21, 0x43, 0xee }, // vwmul.vv v2, v4, v6
+		{ 0x57, 0x21, 0x43, 0xea }, // vwmulsu.vv v2, v4, v6
+		{ 0x57, 0x21, 0x62, 0xf2 }, // vwmaccu.vv v2, v4, v6
+		{ 0x57, 0x21, 0x62, 0xf6 }, // vwmacc.vv v2, v4, v6
+		{ 0x57, 0x21, 0x62, 0xfe }, // vwmaccsu.vv v2, v4, v6
+		{ 0x57, 0x01, 0x43, 0xb2 }, // vnsrl.wv v2, v4, v6
+		{ 0x57, 0x01, 0x43, 0xb6 }, // vnsra.wv v2, v4, v6
+		{ 0x57, 0xf5, 0x05, 0x0d }, // vsetvli a0, a1, e32, m1, ta, ma
+	};
+	RzAnalysis *analysis = rz_analysis_new(NULL);
+	mu_assert_true(rz_analysis_use(analysis, "riscv"), "select RISC-V analysis plugin");
+	static const int widths[] = { 32, 64 };
+	for (size_t width = 0; width < RZ_ARRAY_SIZE(widths); width++) {
+		rz_analysis_set_bits(analysis, widths[width]);
+		for (size_t i = 0; i < RZ_ARRAY_SIZE(instructions); i++) {
+			RzAnalysisOp op;
+			rz_analysis_op_init(&op);
+			int len = rz_analysis_op(analysis, &op, 0, instructions[i], sizeof(instructions[i]), RZ_ANALYSIS_OP_MASK_IL);
+			mu_assert_eq(len, 4, "RVV instruction size");
+			mu_assert_notnull(op.il_op, "representative RVV instruction has RzIL");
+			rz_analysis_op_fini(&op);
+		}
+	}
+	rz_analysis_free(analysis);
+	mu_end;
+}
+
 bool test_rz_core_analysis_bytes() {
 	RzCore *core = rz_core_new();
 	rz_core_arch_configure(core, "x86", 64, NULL, NULL, NULL);
@@ -280,6 +332,7 @@ bool test_rz_core_il_print_rzil() {
 
 int all_tests() {
 	mu_run_test(test_rz_analysis_op_val);
+	mu_run_test(test_riscv_rvv_il_presence);
 	mu_run_test(test_rz_core_analysis_bytes);
 	mu_run_test(test_rz_core_print_disasm);
 	mu_run_test(test_rz_core_print_disasm_resolve_aav_symbols);

@@ -11,11 +11,9 @@
 // -----------------------------------------------------------------------
 // CSR (Control and Status Register) instructions — Zicsr extension
 //
-// We currently support only the floating-point CSRs because they are the
-// only ones that affect program-visible IL state in our model:
-//   fflags  (0x001) — FP accrued exceptions,   bits [4:0] of "fcsr"
-//   frm     (0x002) — FP rounding mode,         bits [7:5] of "fcsr"
-//   fcsr    (0x003) — combined FP control/status register
+// The model covers floating-point CSRs plus the base vector CSRs used by
+// lifted RVV data instructions. vxsat and vxrm are fields of the canonical
+// XLEN-wide "vcsr" IL global; vl, vtype, and vlenb remain read-only here.
 //
 // NOTE: The spec distinguishes "shall not read" (rd=x0) and "shall not
 // write" (rs1=x0 / uimm=0) semantics to avoid triggering side effects on
@@ -38,6 +36,20 @@ static RzILOpBitVector *riscv_csr_read(uint16_t csr, int xlen) {
 	case RISCV_SYSREG_FCSR:
 		// full "fcsr" (only bits [7:0] are meaningful), zero-extended to XLEN
 		return CAST(xlen, IL_FALSE, VARG("fcsr"));
+	case RISCV_SYSREG_VSTART:
+		return CAST(xlen, IL_FALSE, VARG("vstart"));
+	case RISCV_SYSREG_VXSAT:
+		return LOGAND(VARG("vcsr"), UN(xlen, 1));
+	case RISCV_SYSREG_VXRM:
+		return LOGAND(SHIFTR0(VARG("vcsr"), UN(xlen, 1)), UN(xlen, 3));
+	case RISCV_SYSREG_VCSR:
+		return LOGAND(VARG("vcsr"), UN(xlen, 7));
+	case RISCV_SYSREG_VL:
+		return CAST(xlen, IL_FALSE, VARG("vl"));
+	case RISCV_SYSREG_VTYPE:
+		return CAST(xlen, IL_FALSE, VARG("vtype"));
+	case RISCV_SYSREG_VLENB:
+		return UN(xlen, 64);
 	default:
 		return UN(xlen, 0);
 	}
@@ -49,17 +61,26 @@ static RzILOpEffect *riscv_csr_write(uint16_t csr, RzILOpBitVector *val, int xle
 	switch (csr) {
 	case RISCV_SYSREG_FFLAGS:
 		// update bits [4:0] of "fcsr", preserve the rest
-		return SETG("fcsr", LOGOR(
-				       LOGAND(VARG("fcsr"), UN(64, ~0x1FULL)),
-				       LOGAND(CAST(64, IL_FALSE, val), UN(64, 0x1F))));
+		return SETG("fcsr", LOGOR(LOGAND(VARG("fcsr"), UN(64, ~0x1FULL)), LOGAND(CAST(64, IL_FALSE, val), UN(64, 0x1F))));
 	case RISCV_SYSREG_FRM:
 		// update bits [7:5] of "fcsr", preserve the rest
-		return SETG("fcsr", LOGOR(
-				       LOGAND(VARG("fcsr"), UN(64, ~0xE0ULL)),
-				       LOGAND(SHIFTL0(CAST(64, IL_FALSE, val), UN(64, 5)), UN(64, 0xE0))));
+		return SETG("fcsr", LOGOR(LOGAND(VARG("fcsr"), UN(64, ~0xE0ULL)), LOGAND(SHIFTL0(CAST(64, IL_FALSE, val), UN(64, 5)), UN(64, 0xE0))));
 	case RISCV_SYSREG_FCSR:
 		// update "fcsr" directly, masking to the 8 meaningful bits
 		return SETG("fcsr", LOGAND(CAST(64, IL_FALSE, val), UN(64, 0xFF)));
+	case RISCV_SYSREG_VSTART:
+		return SETG("vstart", CAST(xlen, IL_FALSE, val));
+	case RISCV_SYSREG_VXSAT:
+		return SETG("vcsr", LOGOR(LOGAND(VARG("vcsr"), UN(xlen, ~1ULL)), LOGAND(val, UN(xlen, 1))));
+	case RISCV_SYSREG_VXRM:
+		return SETG("vcsr", LOGOR(LOGAND(VARG("vcsr"), UN(xlen, ~6ULL)), LOGAND(SHIFTL0(val, UN(xlen, 1)), UN(xlen, 6))));
+	case RISCV_SYSREG_VCSR:
+		return SETG("vcsr", LOGAND(val, UN(xlen, 7)));
+	case RISCV_SYSREG_VL:
+	case RISCV_SYSREG_VTYPE:
+	case RISCV_SYSREG_VLENB:
+		rz_il_op_pure_free(val);
+		return NOP();
 	default:
 		rz_il_op_pure_free(val);
 		return NOP();

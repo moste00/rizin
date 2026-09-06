@@ -1,0 +1,686 @@
+// SPDX-FileCopyrightText: 2026 Mostafa Mahmoud <ubermenchun@gmail.com>
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "riscv_il_lanewise.h"
+#include "riscv_il_v_elem_ops.h"
+
+#include "analysis_private.h"
+
+#include <rz_il/rz_il_opbuilder_begin.h>
+
+/**
+ * \file
+ * Pseudocode for the two forms of the generated lanewise loop. The reload
+ * blocks move one physical vector register at a time through the scratch
+ * locals. `lanewise_effect` is supplied by the instruction-specific caller.
+ * In the small-and-large form, `destination_is_small` is resolved once while
+ * this tree is built; its conditions below do not become runtime branches.
+ *
+ * Equal-EEW operands
+ * ==================
+ *
+ * \anchor rvv_equal_eew_initialization_pseudocode
+ * Implementation: \ref rvv_build_equal_eew_initialization
+ *
+ * +-- initialization ----------------------------------------------------------------------------------------+
+ * | _rvv_eew = SEW;
+ * | _rvv_eew_elements_per_phyreg = VLEN / _rvv_eew;
+ * | _rvv_eew_phyreg_end_elem = 0;
+ * | _rvv_eew_bit_offset = 0;
+ * | _rvv_elem_index = vstart; <-- the actual index/cursor that tracks the current active logical element
+ * | _rvv_phyreg_offset_in_group = 0;
+ * | _rvv_phyreg_scratchpads_valid = 0;
+ * |            ********* scratchpads to hold the current phyiscal registers being operted on *********
+ * | _rvv_dst_phyreg = 0;
+ * | [[if (source1_base >= 0)]] _rvv_src1_phyreg = 0; // (doesn't exist in the IL at all if src1 is negative)
+ * | [[if (source2_base >= 0)]] _rvv_src2_phyreg = 0; // (doesn't exist in the IL at all if src2 is negative)
+ * +---------------------------------------------------------------------------------------------------------+
+ *
+ * \anchor rvv_equal_eew_body_pseudocode
+ * Implementation: \ref rvv_build_equal_eew_body; loop assembly: \ref foreach_vec_element_lanewise
+ *
+ * +-- body --------------------------------------------------------------+
+ * | while (_rvv_elem_index < vl) {
+ * \anchor rvv_equal_eew_reload_pseudocode
+ * Reload implementation: \ref rvv_build_equal_eew_phyreg_reload
+ * |   +-- reload --------------------------------------------------------+
+ * |   | if (!_rvv_phyreg_scratchpads_valid ||
+ * |   |     _rvv_elem_index == _rvv_eew_phyreg_end_elem) {
+ * |   |     if (_rvv_phyreg_scratchpads_valid)
+ * |   |         commit(destination_base, _rvv_phyreg_offset_in_group, _rvv_dst_phyreg);
+ * |   |     _rvv_phyreg_offset_in_group = _rvv_elem_index / _rvv_eew_elements_per_phyreg;
+ * |   |     [[if (source1_base >= 0)]]
+ * |   |         _rvv_src1_phyreg = select(source1_base, _rvv_phyreg_offset_in_group);
+ * |   |     [[if (source2_base >= 0)]]
+ * |   |         _rvv_src2_phyreg = select(source2_base, _rvv_phyreg_offset_in_group);
+ * |   |
+ * |   |     _rvv_dst_phyreg = select(destination_base, _rvv_phyreg_offset_in_group);
+ * |   |     _rvv_eew_phyreg_end_elem = (_rvv_phyreg_offset_in_group + 1) * _rvv_eew_elements_per_phyreg;
+ * |   |     _rvv_eew_bit_offset = (_rvv_elem_index + _rvv_eew_elements_per_phyreg - _rvv_eew_phyreg_end_elem) * _rvv_eew;
+ * |   |     _rvv_phyreg_scratchpads_valid = 1;
+ * |   | }
+ * |   +------------------------------------------------------------------+
+ * |     // (exactly one of those two branches are actually present in the IL at IL-runtime)
+ * |     [[if (effect_size == RVV_LANEWISE_EFFECT_ONE_ELEMENT)]] {
+ * |         if ([[!masked ||]] ((v0 >> _rvv_elem_index) & 1))
+ * |             execute(lanewise_effect);
+ * \anchor rvv_equal_eew_element_advance_pseudocode
+ * Advance implementation: \ref rvv_build_equal_eew_body
+ * |       +-- advance ---------------------------------------------------+
+ * |       | _rvv_eew_bit_offset += _rvv_eew;
+ * |       | _rvv_elem_index++;
+ * |       +---------------------------------------------------------------+
+ * |     } [[else]] {
+ * \anchor rvv_equal_eew_prepare_pseudocode
+ * Prepare implementation: \ref rvv_build_equal_eew_body
+ * |       +-- prepare ---------------------------------------------------+
+ * |       | _rvv_effect_end_elem = min(vl, _rvv_eew_phyreg_end_elem);
+ * |       | _rvv_effect_elem_count = _rvv_effect_end_elem - _rvv_elem_index;
+ * |       +---------------------------------------------------------------+
+ * |         execute(lanewise_effect);
+ * \anchor rvv_equal_eew_chunk_advance_pseudocode
+ * Advance implementation: \ref rvv_build_equal_eew_body
+ * |       +-- advance ---------------------------------------------------+
+ * |       | _rvv_eew_bit_offset += _rvv_effect_elem_count * _rvv_eew;
+ * |       | _rvv_elem_index = _rvv_effect_end_elem;
+ * |       +---------------------------------------------------------------+
+ * |     }
+ * | }
+ * +----------------------------------------------------------------------+
+ * \anchor rvv_equal_eew_finalization_pseudocode
+ * Implementation: \ref foreach_vec_element_lanewise
+ * if (_rvv_phyreg_scratchpads_valid)
+ *     commit(destination_base, _rvv_phyreg_offset_in_group, _rvv_dst_phyreg);
+ * vstart = 0;
+ *
+ * Small-and-large EEW operands
+ * ============================
+ *
+ * \anchor rvv_small_large_eew_initialization_pseudocode
+ * Implementation: \ref rvv_build_small_large_eew_initialization
+ *
+ * +-- initialization ----------------------------------------------------+
+ * | _rvv_small_eew = small_eew;
+ * | _rvv_large_eew = large_eew;
+ * | _rvv_small_eew_elements_per_phyreg = VLEN / _rvv_small_eew;
+ * | _rvv_large_eew_elements_per_phyreg = VLEN / _rvv_large_eew;
+ * | _rvv_small_eew_phyreg_end_elem = 0;
+ * | _rvv_large_eew_phyreg_end_elem = 0;
+ * | _rvv_small_eew_bit_offset = 0;
+ * | _rvv_large_eew_bit_offset = 0;
+ * | _rvv_elem_index = vstart;
+ * | _rvv_small_eew_phyreg_offset_in_group = 0;
+ * | _rvv_large_eew_phyreg_offset_in_group = 0;
+ * | _rvv_phyreg_scratchpads_valid = 0;
+ * | _rvv_dst_phyreg = 0;
+ * | [[if (source1_base >= 0)]] _rvv_src1_phyreg = 0;
+ * | [[if (source2_base >= 0)]] _rvv_src2_phyreg = 0;
+ * +----------------------------------------------------------------------+
+ *
+ * \anchor rvv_small_large_eew_body_pseudocode
+ * Implementation: \ref rvv_build_small_large_eew_body; loop assembly: \ref foreach_vec_element_lanewise
+ *
+ * +-- body --------------------------------------------------------------+
+ * | while (_rvv_elem_index < vl) {
+ * \anchor rvv_small_large_eew_reload_pseudocode
+ * Reload implementation: \ref rvv_build_small_large_eew_phyreg_reload
+ * |   +-- reload --------------------------------------------------------+
+ *       // The large sized elements is checked first because it finishes first
+ *       // For example, when element sizes are 16 and 32, the 32-sized source will run out first, so it needs reloading more often
+ *       // The 16-sized source is slower to reload since it runs out more slowly (runs at half the step)
+ *       // Since 16-sized reload events must co-occur with the 32-sized reload events, the smaller is checked inside the larger one
+ *       // This generalizes to any sizes related by the fact of being powers of two
+ * |   | if (!_rvv_phyreg_scratchpads_valid || _rvv_elem_index == _rvv_large_eew_phyreg_end_elem) {
+ * |   |     if ([[!destination_is_small &&]] _rvv_phyreg_scratchpads_valid)
+ * |   |         commit(destination_base, _rvv_large_eew_phyreg_offset_in_group, _rvv_dst_phyreg);
+ * |   |     _rvv_large_eew_phyreg_offset_in_group = _rvv_elem_index / _rvv_large_eew_elements_per_phyreg;
+ * |   |     [[if (source1_base >= 0 && contains(large_operands, RVV_OPERAND_SRC1))]]
+ * |   |         _rvv_src1_phyreg = select(source1_base, _rvv_large_eew_phyreg_offset_in_group);
+ * |   |     [[if (source2_base >= 0 && contains(large_operands, RVV_OPERAND_SRC2))]]
+ * |   |         _rvv_src2_phyreg = select(source2_base, _rvv_large_eew_phyreg_offset_in_group);
+ * |   |     [[if (!destination_is_small)]]
+ * |   |         _rvv_dst_phyreg = select(destination_base, _rvv_large_eew_phyreg_offset_in_group);
+ * |   |     _rvv_large_eew_phyreg_end_elem = (_rvv_large_eew_phyreg_offset_in_group + 1) * _rvv_large_eew_elements_per_phyreg;
+ * |   |     _rvv_large_eew_bit_offset = (_rvv_elem_index + _rvv_large_eew_elements_per_phyreg - _rvv_large_eew_phyreg_end_elem) * _rvv_large_eew;
+ * |   |
+ * |   |     if (!_rvv_phyreg_scratchpads_valid || _rvv_elem_index == _rvv_small_eew_phyreg_end_elem) {
+ * |   |         if ([[destination_is_small &&]] _rvv_phyreg_scratchpads_valid)
+ * |   |             commit(destination_base _rvv_small_eew_phyreg_offset_in_group, _rvv_dst_phyreg);
+ * |   |         _rvv_small_eew_phyreg_offset_in_group = _rvv_elem_index / _rvv_small_eew_elements_per_phyreg;
+ * |   |         [[if (source1_base >= 0 && contains(small_operands, RVV_OPERAND_SRC1))]]
+ * |   |             _rvv_src1_phyreg = select(source1_base, _rvv_small_eew_phyreg_offset_in_group);
+ * |   |         [[if (source2_base >= 0 && contains(small_operands, RVV_OPERAND_SRC2))]]
+ * |   |             _rvv_src2_phyreg = select(source2_base, _rvv_small_eew_phyreg_offset_in_group);
+ * |   |         [[if (destination_is_small)]]
+ * |   |             _rvv_dst_phyreg = select(destination_base, _rvv_small_eew_phyreg_offset_in_group);
+ * |   |         _rvv_small_eew_phyreg_end_elem = (_rvv_small_eew_phyreg_offset_in_group + 1) * _rvv_small_eew_elements_per_phyreg;
+ * |   |         _rvv_small_eew_bit_offset = (_rvv_elem_index + _rvv_small_eew_elements_per_phyreg - _rvv_small_eew_phyreg_end_elem) * _rvv_small_eew;
+ * |   |     }
+ * |   |     _rvv_phyreg_scratchpads_valid = 1;
+ * |   | }
+ * |   +------------------------------------------------------------------+
+ * |
+ * |     [[if (effect_size == RVV_LANEWISE_EFFECT_ONE_ELEMENT)]] {
+ * |         if ([[!masked ||]] ((v0 >> _rvv_elem_index) & 1))
+ * |             execute(lanewise_effect);
+ * \anchor rvv_small_large_eew_element_advance_pseudocode
+ * Advance implementation: \ref rvv_build_small_large_eew_body
+ * |       +-- advance ---------------------------------------------------+
+ * |       | _rvv_small_eew_bit_offset += _rvv_small_eew;
+ * |       | _rvv_large_eew_bit_offset += _rvv_large_eew;
+ * |       | _rvv_elem_index++;
+ * |       +---------------------------------------------------------------+
+ * |     } [[else]] {
+ * \anchor rvv_small_large_eew_prepare_pseudocode
+ * Prepare implementation: \ref rvv_build_small_large_eew_body
+ * |       +-- prepare ---------------------------------------------------+
+ * |       | _rvv_effect_end_elem = min(vl, _rvv_large_eew_phyreg_end_elem);
+ * |       | _rvv_effect_elem_count = _rvv_effect_end_elem - _rvv_elem_index;
+ * |       +---------------------------------------------------------------+
+ * |         execute(lanewise_effect);
+ * \anchor rvv_small_large_eew_chunk_advance_pseudocode
+ * Advance implementation: \ref rvv_build_small_large_eew_body
+ * |       +-- advance ---------------------------------------------------+
+ * |       | _rvv_small_eew_bit_offset += _rvv_effect_elem_count * _rvv_small_eew;
+ * |       | _rvv_large_eew_bit_offset += _rvv_effect_elem_count * _rvv_large_eew;
+ * |       | _rvv_elem_index = _rvv_effect_end_elem;
+ * |       +---------------------------------------------------------------+
+ * |     }
+ * | }
+ * +----------------------------------------------------------------------+
+ * \anchor rvv_small_large_eew_finalization_pseudocode
+ * Implementation: \ref foreach_vec_element_lanewise
+ * if (_rvv_phyreg_scratchpads_valid)
+ *     commit(destination_base,
+ *         [[destination_is_small ?]] _rvv_small_eew_phyreg_offset_in_group
+ *                              [[:]] _rvv_large_eew_phyreg_offset_in_group,
+ *         _rvv_dst_phyreg);
+ * vstart = 0;
+ */
+
+/*
+ * The examples below are linked. They use RVV_VLEN = 512, a current logical
+ * element index of 34, vl = 47, equal EEW = 32, small EEW = 16, and large
+ * EEW = 32.
+ */
+
+/**
+ * IL cursor identifying the current logical vector element.
+ * Example: execution starts at vstart = 34, so _rvv_elem_index = 34.
+ */
+static const char *const RVV_ELEM_INDEX = "_rvv_elem_index";
+
+/**
+ * Element width, in bits, used by the equal-EEW loop.
+ * Example: SEW = 32 gives _rvv_eew = 32.
+ */
+const char *const RVV_EEW = "_rvv_eew";
+
+/**
+ * Number of equal-EEW elements held in one physical vector register.
+ * Example: RVV_VLEN / _rvv_eew = 512 / 32 gives _rvv_eew_elements_per_phyreg = 16.
+ */
+const char *const RVV_EEW_ELEMENTS_PER_PHYREG = "_rvv_eew_elements_per_phyreg";
+
+/**
+ * Zero-based offset of the current equal-EEW physical register within its register group.
+ * Example: _rvv_elem_index / _rvv_eew_elements_per_phyreg = 34 / 16 gives
+ * _rvv_phyreg_offset_in_group = 2.
+ */
+static const char *const RVV_PHYREG_OFFSET_IN_GROUP = "_rvv_phyreg_offset_in_group";
+
+/**
+ * Exclusive logical-element boundary of the current equal-EEW physical register.
+ * Example: (_rvv_phyreg_offset_in_group + 1) * _rvv_eew_elements_per_phyreg =
+ * (2 + 1) * 16 gives _rvv_eew_phyreg_end_elem = 48.
+ */
+const char *const RVV_EEW_PHYREG_END_ELEM = "_rvv_eew_phyreg_end_elem";
+
+/**
+ * Bit offset of the current element within the equal-EEW physical-register scratchpad.
+ * Example: (34 + 16 - 48) * 32 gives _rvv_eew_bit_offset = 64.
+ */
+const char *const RVV_EEW_BIT_OFFSET = "_rvv_eew_bit_offset";
+
+/**
+ * Smaller element width, in bits, used by the small-and-large-EEW loop.
+ * Example: the smaller-width side uses _rvv_small_eew = 16.
+ */
+const char *const RVV_SMALL_EEW = "_rvv_small_eew";
+
+/**
+ * Number of small-EEW elements held in one physical vector register.
+ * Example: RVV_VLEN / _rvv_small_eew = 512 / 16 gives
+ * _rvv_small_eew_elements_per_phyreg = 32.
+ */
+static const char *const RVV_SMALL_EEW_ELEMENTS_PER_PHYREG = "_rvv_small_eew_elements_per_phyreg";
+
+/**
+ * Zero-based offset of the current small-EEW physical register within its register group.
+ * Example: _rvv_elem_index / _rvv_small_eew_elements_per_phyreg = 34 / 32 gives
+ * _rvv_small_eew_phyreg_offset_in_group = 1.
+ */
+static const char *const RVV_SMALL_EEW_PHYREG_OFFSET_IN_GROUP = "_rvv_small_eew_phyreg_offset_in_group";
+
+/**
+ * Exclusive logical-element boundary of the current small-EEW physical register.
+ * Example: (_rvv_small_eew_phyreg_offset_in_group + 1) *
+ * _rvv_small_eew_elements_per_phyreg = (1 + 1) * 32 gives
+ * _rvv_small_eew_phyreg_end_elem = 64.
+ */
+static const char *const RVV_SMALL_EEW_PHYREG_END_ELEM = "_rvv_small_eew_phyreg_end_elem";
+
+/**
+ * Bit offset of the current element within the small-EEW physical-register scratchpad.
+ * Example: (34 + 32 - 64) * 16 gives _rvv_small_eew_bit_offset = 32.
+ */
+const char *const RVV_SMALL_EEW_BIT_OFFSET = "_rvv_small_eew_bit_offset";
+
+/**
+ * Larger element width, in bits, used by the small-and-large-EEW loop.
+ * Example: the larger-width side uses _rvv_large_eew = 32.
+ */
+const char *const RVV_LARGE_EEW = "_rvv_large_eew";
+
+/**
+ * Number of large-EEW elements held in one physical vector register.
+ * Example: RVV_VLEN / _rvv_large_eew = 512 / 32 gives
+ * _rvv_large_eew_elements_per_phyreg = 16.
+ */
+static const char *const RVV_LARGE_EEW_ELEMENTS_PER_PHYREG = "_rvv_large_eew_elements_per_phyreg";
+
+/**
+ * Zero-based offset of the current large-EEW physical register within its register group.
+ * Example: _rvv_elem_index / _rvv_large_eew_elements_per_phyreg = 34 / 16 gives
+ * _rvv_large_eew_phyreg_offset_in_group = 2.
+ */
+static const char *const RVV_LARGE_EEW_PHYREG_OFFSET_IN_GROUP = "_rvv_large_eew_phyreg_offset_in_group";
+
+/**
+ * Exclusive logical-element boundary of the current large-EEW physical register.
+ * Example: (_rvv_large_eew_phyreg_offset_in_group + 1) *
+ * _rvv_large_eew_elements_per_phyreg = (2 + 1) * 16 gives
+ * _rvv_large_eew_phyreg_end_elem = 48.
+ */
+static const char *const RVV_LARGE_EEW_PHYREG_END_ELEM = "_rvv_large_eew_phyreg_end_elem";
+
+/**
+ * Bit offset of the current element within the large-EEW physical-register scratchpad.
+ * Example: (34 + 16 - 48) * 32 gives _rvv_large_eew_bit_offset = 64.
+ */
+const char *const RVV_LARGE_EEW_BIT_OFFSET = "_rvv_large_eew_bit_offset";
+
+/**
+ * Exclusive logical-element boundary of the current full-physical-register effect.
+ * Example: min(vl, _rvv_eew_phyreg_end_elem) = min(47, 48) gives
+ * _rvv_effect_end_elem = 47; the large-EEW form gives the same result.
+ */
+const char *const RVV_EFFECT_END_ELEM = "_rvv_effect_end_elem";
+
+/**
+ * Number of logical elements processed by the current full-physical-register effect.
+ * Example: _rvv_effect_end_elem - _rvv_elem_index = 47 - 34 gives
+ * _rvv_effect_elem_count = 13.
+ */
+static const char *const RVV_EFFECT_ELEM_COUNT = "_rvv_effect_elem_count";
+
+/**
+ * Flag indicating whether the physical-register scratchpads hold selected register values.
+ * Example: after the first reload, _rvv_phyreg_scratchpads_valid = 1.
+ */
+static const char *const RVV_PHYREG_SCRATCHPADS_VALID = "_rvv_phyreg_scratchpads_valid";
+
+/**
+ * VLEN-bit scratchpad containing the selected physical register for source operand 1.
+ * Example: source1_base = v8 plus _rvv_phyreg_offset_in_group = 2 selects v10, so
+ * _rvv_src1_phyreg contains the 512-bit value of v10.
+ */
+const char *const RVV_SRC1_PHYREG = "_rvv_src1_phyreg";
+
+/**
+ * VLEN-bit scratchpad containing the selected physical register for source operand 2.
+ * Example: source2_base = v16 plus _rvv_phyreg_offset_in_group = 2 selects v18, so
+ * _rvv_src2_phyreg contains the 512-bit value of v18.
+ */
+const char *const RVV_SRC2_PHYREG = "_rvv_src2_phyreg";
+
+/**
+ * VLEN-bit scratchpad containing and accumulating the selected destination physical register.
+ * Example: destination_base = v24 plus _rvv_phyreg_offset_in_group = 2 selects v26, so
+ * _rvv_dst_phyreg initially contains the 512-bit value of v26.
+ */
+const char *const RVV_DST_PHYREG = "_rvv_dst_phyreg";
+
+static bool rvv_eew_group_contains(const RvvOperandRole operands[2], RvvOperandRole operand) {
+	return operands[0] == operand || operands[1] == operand;
+}
+
+static RzILOpEffect *rvv_select_source_phyreg(RzAnalysis *analysis, int source_base,
+	const char *source_phyreg_index, const char *source_phyreg) {
+	return SETL(source_phyreg,
+		rvv_select_physical_register(source_base, 8, source_phyreg_index, analysis->bits));
+}
+
+static RzILOpEffect *rvv_select_sources_for_eew_group(RzAnalysis *analysis,
+	const RvvOperandRole operands[2], int source1_base, int source2_base, const char *phyreg_index) {
+	RzILOpEffect *load_source1 = source1_base >= 0 && rvv_eew_group_contains(operands, RVV_OPERAND_SRC1)
+		? rvv_select_source_phyreg(analysis, source1_base, phyreg_index, RVV_SRC1_PHYREG)
+		: NOP();
+	RzILOpEffect *load_source2 = source2_base >= 0 && rvv_eew_group_contains(operands, RVV_OPERAND_SRC2)
+		? rvv_select_source_phyreg(analysis, source2_base, phyreg_index, RVV_SRC2_PHYREG)
+		: NOP();
+	return SEQ2(load_source1, load_source2);
+}
+
+static RzILOpEffect *rvv_set_eew_phyreg_geometry(const char *eew, const char *elements_per_phyreg,
+	const char *phyreg_index, const char *phyreg_end_elem, const char *bit_offset) {
+	return SEQ2(
+		SETL(phyreg_end_elem,
+			ADD(MUL(VARL(phyreg_index), VARL(elements_per_phyreg)), VARL(elements_per_phyreg))),
+		SETL(bit_offset,
+			MUL(CAST(RVV_VLEN, IL_FALSE,
+				    SUB(ADD(VARL(RVV_ELEM_INDEX), VARL(elements_per_phyreg)), VARL(phyreg_end_elem))),
+				CAST(RVV_VLEN, IL_FALSE, VARL(eew)))));
+}
+
+/**
+ * Pseudocode: \ref rvv_equal_eew_reload_pseudocode "equal-EEW reload".
+ */
+static RzILOpEffect *rvv_build_equal_eew_phyreg_reload(RzAnalysis *analysis,
+	int destination_base, int source1_base, int source2_base) {
+	RzILOpEffect *load_source1 = source1_base >= 0
+		? rvv_select_source_phyreg(analysis, source1_base, RVV_PHYREG_OFFSET_IN_GROUP, RVV_SRC1_PHYREG)
+		: NOP();
+	RzILOpEffect *load_source2 = source2_base >= 0
+		? rvv_select_source_phyreg(analysis, source2_base, RVV_PHYREG_OFFSET_IN_GROUP, RVV_SRC2_PHYREG)
+		: NOP();
+	RzILOpEffect *reload = SEQN(7,
+		// commit the scratchpad destination before loading a new one, only if the scratchpads are valid
+		BRANCH(NON_ZERO(VARL(RVV_PHYREG_SCRATCHPADS_VALID)),
+			rvv_commit_physical_register(destination_base, 8, RVV_PHYREG_OFFSET_IN_GROUP, RVV_DST_PHYREG, analysis->bits), NOP()),
+		SETL(RVV_PHYREG_OFFSET_IN_GROUP, DIV(VARL(RVV_ELEM_INDEX), VARL(RVV_EEW_ELEMENTS_PER_PHYREG))),
+		load_source1,
+		load_source2,
+		SETL(RVV_DST_PHYREG,
+			rvv_select_physical_register(destination_base, 8, RVV_PHYREG_OFFSET_IN_GROUP, analysis->bits)),
+		rvv_set_eew_phyreg_geometry(RVV_EEW, RVV_EEW_ELEMENTS_PER_PHYREG,
+			RVV_PHYREG_OFFSET_IN_GROUP, RVV_EEW_PHYREG_END_ELEM, RVV_EEW_BIT_OFFSET),
+		SETL(RVV_PHYREG_SCRATCHPADS_VALID, UN(analysis->bits, 1)));
+	return BRANCH(
+		// reload when:
+		//               (physical-register scratchpads are not yet valid) OR
+		OR(IS_ZERO(VARL(RVV_PHYREG_SCRATCHPADS_VALID)),
+			//               (the current element index is equal to the element past the phyiscal register ends)
+			EQ(VARL(RVV_ELEM_INDEX), VARL(RVV_EEW_PHYREG_END_ELEM))),
+
+		reload, NOP());
+}
+
+/**
+ * Pseudocode: \ref rvv_small_large_eew_reload_pseudocode "small-and-large-EEW reload".
+ */
+static RzILOpEffect *rvv_build_small_large_eew_phyreg_reload(RzAnalysis *analysis,
+	int destination_base, int source1_base, int source2_base, const RvvOperandsEEWInfo *eew_info) {
+	const RvvOperandRole *small_operands = eew_info->small_and_large.small_eew_operands;
+	const RvvOperandRole *large_operands = eew_info->small_and_large.large_eew_operands;
+	RzILOpEffect *large_prepare = SEQ2(
+		SETL(RVV_LARGE_EEW_PHYREG_OFFSET_IN_GROUP,
+			DIV(VARL(RVV_ELEM_INDEX), VARL(RVV_LARGE_EEW_ELEMENTS_PER_PHYREG))),
+		rvv_select_sources_for_eew_group(analysis, large_operands, source1_base, source2_base,
+			RVV_LARGE_EEW_PHYREG_OFFSET_IN_GROUP));
+	RzILOpEffect *large_geometry = rvv_set_eew_phyreg_geometry(
+		RVV_LARGE_EEW, RVV_LARGE_EEW_ELEMENTS_PER_PHYREG,
+		RVV_LARGE_EEW_PHYREG_OFFSET_IN_GROUP, RVV_LARGE_EEW_PHYREG_END_ELEM, RVV_LARGE_EEW_BIT_OFFSET);
+	RzILOpEffect *small_prepare = SEQ2(
+		SETL(RVV_SMALL_EEW_PHYREG_OFFSET_IN_GROUP,
+			DIV(VARL(RVV_ELEM_INDEX), VARL(RVV_SMALL_EEW_ELEMENTS_PER_PHYREG))),
+		rvv_select_sources_for_eew_group(analysis, small_operands, source1_base, source2_base,
+			RVV_SMALL_EEW_PHYREG_OFFSET_IN_GROUP));
+	RzILOpEffect *small_geometry = rvv_set_eew_phyreg_geometry(
+		RVV_SMALL_EEW, RVV_SMALL_EEW_ELEMENTS_PER_PHYREG,
+		RVV_SMALL_EEW_PHYREG_OFFSET_IN_GROUP, RVV_SMALL_EEW_PHYREG_END_ELEM, RVV_SMALL_EEW_BIT_OFFSET);
+
+	const char *destination_phyreg_index;
+	RzILOpEffect *destination_prepare;
+	RzILOpEffect *destination_geometry;
+	RzILOpEffect *large_transition;
+	RzILOpEffect *small_transition;
+	RzILOpEffect **destination_transition;
+	if (rvv_eew_group_contains(small_operands, RVV_OPERAND_DST)) {
+		destination_phyreg_index = RVV_SMALL_EEW_PHYREG_OFFSET_IN_GROUP;
+		destination_prepare = small_prepare;
+		destination_geometry = small_geometry;
+		destination_transition = &small_transition;
+		large_transition = SEQ2(large_prepare, large_geometry);
+	} else {
+		destination_phyreg_index = RVV_LARGE_EEW_PHYREG_OFFSET_IN_GROUP;
+		destination_prepare = large_prepare;
+		destination_geometry = large_geometry;
+		destination_transition = &large_transition;
+		small_transition = SEQ2(small_prepare, small_geometry);
+	}
+
+	RzILOpEffect *commit_destination = BRANCH(NON_ZERO(VARL(RVV_PHYREG_SCRATCHPADS_VALID)),
+		rvv_commit_physical_register(destination_base, 8,
+			destination_phyreg_index, RVV_DST_PHYREG, analysis->bits),
+		NOP());
+	RzILOpEffect *load_destination = SETL(RVV_DST_PHYREG,
+		rvv_select_physical_register(destination_base, 8, destination_phyreg_index, analysis->bits));
+	*destination_transition = SEQ4(
+		commit_destination, destination_prepare, load_destination, destination_geometry);
+
+	RzILOpEffect *reload = SEQ3(
+		large_transition,
+		BRANCH(OR(IS_ZERO(VARL(RVV_PHYREG_SCRATCHPADS_VALID)),
+			       EQ(VARL(RVV_ELEM_INDEX), VARL(RVV_SMALL_EEW_PHYREG_END_ELEM))),
+			small_transition, NOP()),
+		SETL(RVV_PHYREG_SCRATCHPADS_VALID, UN(analysis->bits, 1)));
+	return BRANCH(
+		OR(IS_ZERO(VARL(RVV_PHYREG_SCRATCHPADS_VALID)),
+			EQ(VARL(RVV_ELEM_INDEX), VARL(RVV_LARGE_EEW_PHYREG_END_ELEM))),
+		reload, NOP());
+}
+
+/**
+ * Builds the initialization sequence for the instructions whose EEW is equal for all 3 of its operands and equal to SEW.
+ *
+ * Pseudocode: \ref rvv_equal_eew_initialization_pseudocode "equal-EEW initialization".
+ */
+static RzILOpEffect *rvv_build_equal_eew_initialization(RzAnalysis *analysis,
+	int source1_base, int source2_base) {
+	// initialize the scratchpad registers we're going to use to load sources into
+	// mainly for the validator, we don't gain anything by putting 0s
+	RzILOpEffect *initialize_source1 = source1_base >= 0
+		? SETL(RVV_SRC1_PHYREG, UN(RVV_VLEN, 0))
+		: NOP();
+	RzILOpEffect *initialize_source2 = source2_base >= 0
+		? SETL(RVV_SRC2_PHYREG, UN(RVV_VLEN, 0))
+		: NOP();
+
+	RzILOpEffect *initialize_eew = SEQ4(
+		// --------------------------------------  constants ------------------------------------------
+		SETL(RVV_EEW, rvv_sew_xlen(analysis->bits)),
+		// the numbet of elements in each physical register = (phyiscal register length)/(element width)
+		SETL(RVV_EEW_ELEMENTS_PER_PHYREG,
+			DIV(UN(analysis->bits, RVV_VLEN), VARL(RVV_EEW))),
+		// --------------------------------------------------------------------------------------------
+		//
+		// the element at which the current phyiscal register being processsed will end, variable per iteration
+		// initialized here to 0 for the validator
+		SETL(RVV_EEW_PHYREG_END_ELEM, UN(analysis->bits, 0)),
+		// the bit offset of the current element, variable per iteration
+		SETL(RVV_EEW_BIT_OFFSET, UN(RVV_VLEN, 0)));
+	return SEQN(7,
+		initialize_eew,
+		// we start by processing vstart, increments each iteration
+		SETL(RVV_ELEM_INDEX, VARG("vstart")),
+		// whether the physical-register scratchpads contain valid values
+		SETL(RVV_PHYREG_SCRATCHPADS_VALID, UN(analysis->bits, 0)),
+		// the physical-register offset within the vector register group
+		SETL(RVV_PHYREG_OFFSET_IN_GROUP, UN(analysis->bits, 0)),
+		// the index of the current scratchpad destination in its group
+		SETL(RVV_DST_PHYREG, UN(RVV_VLEN, 0)),
+		initialize_source1,
+		initialize_source2);
+}
+
+/**
+ * Builds the initialization for instructions that has two EEWs, one is smaller (at a (2n)x ratio) than the other.
+ *
+ * Pseudocode: \ref rvv_small_large_eew_initialization_pseudocode "small-and-large-EEW initialization".
+ */
+static RzILOpEffect *rvv_build_small_large_eew_initialization(RzAnalysis *analysis,
+	int source1_base, int source2_base, const RvvOperandsEEWInfo *eew_info) {
+	RzILOpEffect *initialize_source1 = source1_base >= 0
+		? SETL(RVV_SRC1_PHYREG, UN(RVV_VLEN, 0))
+		: NOP();
+	RzILOpEffect *initialize_source2 = source2_base >= 0
+		? SETL(RVV_SRC2_PHYREG, UN(RVV_VLEN, 0))
+		: NOP();
+	RzILOpEffect *initialize_eew = SEQN(8,
+		SETL(RVV_SMALL_EEW, CAST(analysis->bits, IL_FALSE, eew_info->small_and_large.small_eew)),
+		SETL(RVV_LARGE_EEW, CAST(analysis->bits, IL_FALSE, eew_info->small_and_large.large_eew)),
+		SETL(RVV_SMALL_EEW_ELEMENTS_PER_PHYREG,
+			DIV(UN(analysis->bits, RVV_VLEN), VARL(RVV_SMALL_EEW))),
+		SETL(RVV_LARGE_EEW_ELEMENTS_PER_PHYREG,
+			DIV(UN(analysis->bits, RVV_VLEN), VARL(RVV_LARGE_EEW))),
+		SETL(RVV_SMALL_EEW_PHYREG_END_ELEM, UN(analysis->bits, 0)),
+		SETL(RVV_LARGE_EEW_PHYREG_END_ELEM, UN(analysis->bits, 0)),
+		SETL(RVV_SMALL_EEW_BIT_OFFSET, UN(RVV_VLEN, 0)),
+		SETL(RVV_LARGE_EEW_BIT_OFFSET, UN(RVV_VLEN, 0)));
+	return SEQN(7,
+		initialize_eew,
+		SETL(RVV_ELEM_INDEX, VARG("vstart")),
+		// whether the physical-register scratchpads contain valid values
+		SETL(RVV_PHYREG_SCRATCHPADS_VALID, UN(analysis->bits, 0)),
+		SEQ2(
+			SETL(RVV_SMALL_EEW_PHYREG_OFFSET_IN_GROUP, UN(analysis->bits, 0)),
+			SETL(RVV_LARGE_EEW_PHYREG_OFFSET_IN_GROUP, UN(analysis->bits, 0))),
+		SETL(RVV_DST_PHYREG, UN(RVV_VLEN, 0)),
+		initialize_source1,
+		initialize_source2);
+}
+
+static RzILOpEffect *rvv_mask_one_element_effect(bool masked, RzILOpEffect *lanewise_effect) {
+	if (!masked) {
+		return lanewise_effect;
+	}
+	RzILOpBool *mask_enabled = NON_ZERO(LOGAND(
+		SHIFTR0(VARG("v0"), CAST(RVV_VLEN, IL_FALSE, VARL(RVV_ELEM_INDEX))),
+		rz_riscv_rvv_element_const(1)));
+	return BRANCH(mask_enabled, lanewise_effect, NOP());
+}
+
+/**
+ * Pseudocode: \ref rvv_equal_eew_body_pseudocode "equal-EEW body",
+ * \ref rvv_equal_eew_element_advance_pseudocode "one-element advance",
+ * \ref rvv_equal_eew_prepare_pseudocode "full-physical-register prepare", and
+ * \ref rvv_equal_eew_chunk_advance_pseudocode "full-physical-register advance".
+ */
+static RzILOpEffect *rvv_build_equal_eew_body(RzAnalysis *analysis, RvvLanewiseEffectSize effect_size,
+	bool masked, RzILOpEffect *reload, RzILOpEffect *lanewise_effect) {
+	if (effect_size == RVV_LANEWISE_EFFECT_ONE_ELEMENT) {
+		RzILOpEffect *advance = SEQ2(
+			SETL(RVV_EEW_BIT_OFFSET,
+				ADD(VARL(RVV_EEW_BIT_OFFSET), CAST(RVV_VLEN, IL_FALSE, VARL(RVV_EEW)))),
+			SETL(RVV_ELEM_INDEX, ADD(VARL(RVV_ELEM_INDEX), UN(analysis->bits, 1))));
+		return SEQ3(reload, rvv_mask_one_element_effect(masked, lanewise_effect), advance);
+	}
+	RzILOpEffect *prepare_effect = SEQ2(
+		SETL(RVV_EFFECT_END_ELEM,
+			ITE(ULT(VARG("vl"), VARL(RVV_EEW_PHYREG_END_ELEM)),
+				VARG("vl"), VARL(RVV_EEW_PHYREG_END_ELEM))),
+		SETL(RVV_EFFECT_ELEM_COUNT, SUB(VARL(RVV_EFFECT_END_ELEM), VARL(RVV_ELEM_INDEX))));
+	RzILOpEffect *advance = SEQ2(
+		SETL(RVV_EEW_BIT_OFFSET,
+			ADD(VARL(RVV_EEW_BIT_OFFSET),
+				MUL(CAST(RVV_VLEN, IL_FALSE, VARL(RVV_EFFECT_ELEM_COUNT)),
+					CAST(RVV_VLEN, IL_FALSE, VARL(RVV_EEW))))),
+		SETL(RVV_ELEM_INDEX, VARL(RVV_EFFECT_END_ELEM)));
+	return SEQ4(reload, prepare_effect, lanewise_effect, advance);
+}
+
+/**
+ * Pseudocode: \ref rvv_small_large_eew_body_pseudocode "small-and-large-EEW body",
+ * \ref rvv_small_large_eew_element_advance_pseudocode "one-element advance",
+ * \ref rvv_small_large_eew_prepare_pseudocode "full-physical-register prepare", and
+ * \ref rvv_small_large_eew_chunk_advance_pseudocode "full-physical-register advance".
+ */
+static RzILOpEffect *rvv_build_small_large_eew_body(RzAnalysis *analysis, RvvLanewiseEffectSize effect_size,
+	bool masked, RzILOpEffect *reload, RzILOpEffect *lanewise_effect) {
+	if (effect_size == RVV_LANEWISE_EFFECT_ONE_ELEMENT) {
+		RzILOpEffect *advance = SEQ3(
+			SETL(RVV_SMALL_EEW_BIT_OFFSET,
+				ADD(VARL(RVV_SMALL_EEW_BIT_OFFSET), CAST(RVV_VLEN, IL_FALSE, VARL(RVV_SMALL_EEW)))),
+			SETL(RVV_LARGE_EEW_BIT_OFFSET,
+				ADD(VARL(RVV_LARGE_EEW_BIT_OFFSET), CAST(RVV_VLEN, IL_FALSE, VARL(RVV_LARGE_EEW)))),
+			SETL(RVV_ELEM_INDEX, ADD(VARL(RVV_ELEM_INDEX), UN(analysis->bits, 1))));
+		return SEQ3(reload, rvv_mask_one_element_effect(masked, lanewise_effect), advance);
+	}
+	RzILOpEffect *prepare_effect = SEQ2(
+		SETL(RVV_EFFECT_END_ELEM,
+			ITE(ULT(VARG("vl"), VARL(RVV_LARGE_EEW_PHYREG_END_ELEM)),
+				VARG("vl"), VARL(RVV_LARGE_EEW_PHYREG_END_ELEM))),
+		SETL(RVV_EFFECT_ELEM_COUNT, SUB(VARL(RVV_EFFECT_END_ELEM), VARL(RVV_ELEM_INDEX))));
+	RzILOpEffect *advance = SEQ3(
+		SETL(RVV_SMALL_EEW_BIT_OFFSET,
+			ADD(VARL(RVV_SMALL_EEW_BIT_OFFSET),
+				MUL(CAST(RVV_VLEN, IL_FALSE, VARL(RVV_EFFECT_ELEM_COUNT)),
+					CAST(RVV_VLEN, IL_FALSE, VARL(RVV_SMALL_EEW))))),
+		SETL(RVV_LARGE_EEW_BIT_OFFSET,
+			ADD(VARL(RVV_LARGE_EEW_BIT_OFFSET),
+				MUL(CAST(RVV_VLEN, IL_FALSE, VARL(RVV_EFFECT_ELEM_COUNT)),
+					CAST(RVV_VLEN, IL_FALSE, VARL(RVV_LARGE_EEW))))),
+		SETL(RVV_ELEM_INDEX, VARL(RVV_EFFECT_END_ELEM)));
+	return SEQ4(reload, prepare_effect, lanewise_effect, advance);
+}
+
+/**
+ * Pseudocode: \ref rvv_equal_eew_body_pseudocode "equal-EEW loop",
+ * \ref rvv_equal_eew_finalization_pseudocode "equal-EEW finalization",
+ * \ref rvv_small_large_eew_body_pseudocode "small-and-large-EEW loop", and
+ * \ref rvv_small_large_eew_finalization_pseudocode "small-and-large-EEW finalization".
+ */
+RzILOpEffect *foreach_vec_element_lanewise(RzAnalysis *analysis,
+	int destination_base, int source1_base, int source2_base, RvvOperandsEEWInfo eew_info,
+	RvvLanewiseEffectSize effect_size, bool masked, RzILOpEffect *lanewise_effect) {
+	RzILOpEffect *initialize;
+	RzILOpEffect *reload;
+	RzILOpEffect *body;
+	const char *destination_phyreg_index;
+	if (eew_info.relative_size == ALL_OPERANDS_EQUAL_EEW) {
+		initialize = rvv_build_equal_eew_initialization(analysis, source1_base, source2_base);
+		reload = rvv_build_equal_eew_phyreg_reload(analysis,
+			destination_base, source1_base, source2_base);
+		body = rvv_build_equal_eew_body(analysis, effect_size, masked, reload, lanewise_effect);
+		destination_phyreg_index = RVV_PHYREG_OFFSET_IN_GROUP;
+	} else {
+		initialize = rvv_build_small_large_eew_initialization(analysis,
+			source1_base, source2_base, &eew_info);
+		reload = rvv_build_small_large_eew_phyreg_reload(analysis,
+			destination_base, source1_base, source2_base, &eew_info);
+		body = rvv_build_small_large_eew_body(analysis, effect_size, masked, reload, lanewise_effect);
+		bool destination_is_small = rvv_eew_group_contains(
+			eew_info.small_and_large.small_eew_operands, RVV_OPERAND_DST);
+		destination_phyreg_index = destination_is_small
+			? RVV_SMALL_EEW_PHYREG_OFFSET_IN_GROUP
+			: RVV_LARGE_EEW_PHYREG_OFFSET_IN_GROUP;
+	}
+	/** Main Vector Loop:
+	 * init;
+	 * while (i < vl) {
+	 *    body;
+	 * }
+	 */
+	RzILOpEffect *execute = SEQ2(initialize,
+		REPEAT(ULT(VARL(RVV_ELEM_INDEX), VARG("vl")), body));
+
+	return SEQ3(
+		// execute the main loop
+		execute,
+		// if the scratchpads are valid, commit the final residual destination value
+		BRANCH(NON_ZERO(VARL(RVV_PHYREG_SCRATCHPADS_VALID)),
+			rvv_commit_physical_register(destination_base, 8, destination_phyreg_index, RVV_DST_PHYREG, analysis->bits),
+			NOP()),
+		SETG("vstart", UN(analysis->bits, 0)));
+}

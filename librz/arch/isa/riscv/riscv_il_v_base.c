@@ -1,0 +1,238 @@
+// SPDX-FileCopyrightText: 2026 Mostafa Mahmoud <ubermenchun@gmail.com>
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "riscv_il_v_base.h"
+
+#include <rz_il/rz_il_opbuilder_begin.h>
+
+static const char *const rvv_vnames[32] = {
+	"v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+	"v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+	"v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+	"v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31"
+};
+
+int rvv_vreg_index(uint32_t reg) {
+	/* Most RVV instructions decode an encoded vN operand as RISCV_REG_Vn,
+	 * regardless of the dynamic LMUL in vtype. Instructions with a statically
+	 * fixed register-group size, including vmv2r.v, vmv4r.v, and vmv8r.v,
+	 * instead decode to LLVM's VnM2/VnM4/VnM8 physical super-register enums.
+	 * Although all of those enums print as vN and encode the same five-bit base
+	 * register number, Capstone preserves the distinct enum in operand details.
+	 * Keep every aligned grouped-register case: every one can occur as an
+	 * instruction operand. */
+	if (reg >= RISCV_REG_V0 && reg <= RISCV_REG_V31) {
+		return (int)(reg - RISCV_REG_V0);
+	}
+	switch (reg) {
+	case RISCV_REG_V0M2:
+	case RISCV_REG_V0M4:
+	case RISCV_REG_V0M8: return 0;
+	case RISCV_REG_V2M2: return 2;
+	case RISCV_REG_V4M2:
+	case RISCV_REG_V4M4: return 4;
+	case RISCV_REG_V6M2: return 6;
+	case RISCV_REG_V8M2:
+	case RISCV_REG_V8M4:
+	case RISCV_REG_V8M8: return 8;
+	case RISCV_REG_V10M2: return 10;
+	case RISCV_REG_V12M2:
+	case RISCV_REG_V12M4: return 12;
+	case RISCV_REG_V14M2: return 14;
+	case RISCV_REG_V16M2:
+	case RISCV_REG_V16M4:
+	case RISCV_REG_V16M8: return 16;
+	case RISCV_REG_V18M2: return 18;
+	case RISCV_REG_V20M2:
+	case RISCV_REG_V20M4: return 20;
+	case RISCV_REG_V22M2: return 22;
+	case RISCV_REG_V24M2:
+	case RISCV_REG_V24M4:
+	case RISCV_REG_V24M8: return 24;
+	case RISCV_REG_V26M2: return 26;
+	case RISCV_REG_V28M2:
+	case RISCV_REG_V28M4: return 28;
+	case RISCV_REG_V30M2: return 30;
+	default: return -1;
+	}
+}
+
+bool rvv_has_mask_operand(const cs_riscv *ri, unsigned operand_count) {
+	return ri->op_count == operand_count + 1 &&
+		ri->operands[operand_count].type == RISCV_OP_REG &&
+		ri->operands[operand_count].reg == RISCV_REG_V0;
+}
+
+RzILOpBool *rvv_or(RzILOpBool *a, RzILOpBool *b) {
+	return a ? OR(a, b) : b;
+}
+
+RzILOpBitVector *rvv_vsew(ut32 xlen) {
+	return CAST(3, IL_FALSE, SHIFTR0(VARG("vtype"), UN(xlen, 3)));
+}
+
+RzILOpBitVector *rvv_sew_xlen(ut32 xlen) {
+	return SHIFTL0(UN(xlen, 8), CAST(xlen, IL_FALSE, rvv_vsew(xlen)));
+}
+
+RzILOpBitVector *rvv_eew_for_shift(ut32 xlen, int eew_shift) {
+	RzILOpBitVector *sew = rvv_sew_xlen(xlen);
+	if (eew_shift > 0) {
+		return SHIFTL0(sew, UN(xlen, eew_shift));
+	}
+	if (eew_shift < 0) {
+		return SHIFTR0(sew, UN(xlen, -eew_shift));
+	}
+	return sew;
+}
+
+const char *rvv_vreg_name(unsigned reg) {
+	return rvv_vnames[reg];
+}
+
+RzILOpBitVector *rvv_select_physical_register(int base, unsigned chunk_count, const char *chunk_local, ut32 xlen) {
+	RzILOpBitVector *result = UN(RVV_VLEN, 0);
+	for (int chunk = chunk_count - 1; chunk >= 0; chunk--) {
+		int reg = base + chunk;
+		RzILOpBitVector *value = reg >= 0 && reg < 32 ? VARG(rvv_vnames[reg]) : UN(RVV_VLEN, 0);
+		result = ITE(EQ(VARL(chunk_local), UN(xlen, chunk)), value, result);
+	}
+	return result;
+}
+
+RzILOpEffect *rvv_commit_physical_register(int base, unsigned chunk_count, const char *chunk_local, const char *value_local, ut32 xlen) {
+	RzILOpEffect *result = NOP();
+	for (unsigned chunk = 0; chunk < chunk_count; chunk++) {
+		int reg = base + chunk;
+		RzILOpEffect *commit = reg >= 0 && reg < 32 ? SETG(rvv_vnames[reg], VARL(value_local)) : NOP();
+		result = SEQ2(result, BRANCH(EQ(VARL(chunk_local), UN(xlen, chunk)), commit, NOP()));
+	}
+	return result;
+}
+
+static RzILOpBitVector *rvv_vlmul(void) {
+	return CAST(3, IL_FALSE, VARG("vtype"));
+}
+
+RvvLmulExponent rvv_lmul_exp(unsigned enc) {
+	static const RvvLmulExponent exps[8] = {
+		{ true, 0 }, { true, 1 }, { true, 2 }, { true, 3 },
+		{ false, 0 }, { true, -3 }, { true, -2 }, { true, -1 }
+	};
+	return exps[enc & 7];
+}
+
+static int rvv_regs_for_exp(int exp) {
+	return exp <= 0 ? 1 : 1 << exp;
+}
+
+bool is_valid_base_for_group(int base, int exp) {
+	if (base < 0 || exp < -3 || exp > 3) {
+		return false;
+	}
+	int regs = rvv_regs_for_exp(exp);
+	/*
+	 * regs | regs - 1 | alignment mask | valid base registers
+	 *    1 |        0 |           000b | v0-v31
+	 *    2 |        1 |           001b | v0, v2, ..., v30
+	 *    4 |        3 |           011b | v0, v4, ..., v28
+	 *    8 |        7 |           111b | v0, v8, v16, v24
+	 */
+	bool naturally_aligned = !(base & (regs - 1));
+	return naturally_aligned && base + regs <= 32;
+}
+
+static bool rvv_source_layout_ok(const RvvOperandLayout *l, int lexp, int dregs, int source_base, int source_eew_shift) {
+	if (source_base < 0) {
+		return true;
+	}
+	int sexp = lexp + source_eew_shift;
+	if (!is_valid_base_for_group(source_base, sexp)) {
+		return false;
+	}
+	int sregs = rvv_regs_for_exp(sexp);
+	/*
+	 * think of groups as half-open intervals on a "number line" with register indices
+	 *
+	 *   destination: [ destination_base, destination_base + dregs )
+	 *   source:      [ source_base,      source_base + sregs      )
+	 *
+	 * Overlap ([0,4) with [2,6)):
+	 *
+	 *   registers:    0   1   2   3   4   5
+	 *   destination: | D | D | D | D |
+	 *   source:              | S | S | S | S |
+	 *                              ^ shared registers 2 and 3
+	 *
+	 * Merely adjacent ([0,2) and [2,4)):
+	 *
+	 *   registers:    0   1   2   3   4   5
+	 *   destination: | D | D |
+	 *   source:              | S | S |
+	 *                              ^ same boundary, no shared register
+	 *
+	 * Neither interval may start at or after the other interval's end.
+	 */
+	int dstart = l->destination_base;
+	int dend = l->destination_base + dregs;
+	int sstart = source_base;
+	int send = source_base + sregs;
+	bool overlap = dstart < send && sstart < dend;
+	if (!overlap || l->destination_eew_shift == source_eew_shift) {
+		return true;
+	}
+	if (l->destination_eew_shift < source_eew_shift) {
+		return l->destination_base == source_base; /* narrow destination: low part */
+	}
+	return sexp >= 0 && source_base + sregs == l->destination_base + dregs; /* wide destination: high part */
+}
+
+/* Generate a runtime LMUL predicate after checking every static alignment,
+ * range and overlap rule for each of the seven legal vlmul encodings. */
+RzILOpBool *rvv_layout_legal(const RvvOperandLayout *layout) {
+	RzILOpBool *choices = NULL;
+	for (unsigned enc = 0; enc < 8; enc++) {
+		RvvLmulExponent lmul = rvv_lmul_exp(enc);
+		if (!lmul.valid || !is_valid_base_for_group(layout->destination_base, lmul.value + layout->destination_eew_shift)) {
+			continue;
+		}
+		int lexp = lmul.value;
+		int dexp = lexp + layout->destination_eew_shift;
+		int dregs = rvv_regs_for_exp(dexp);
+		bool ok = rvv_source_layout_ok(layout, lexp, dregs,
+				  layout->source1_base, layout->source1_eew_shift) &&
+			rvv_source_layout_ok(layout, lexp, dregs,
+				layout->source2_base, layout->source2_eew_shift);
+		if (layout->masked && !layout->mask_result && layout->destination_base == 0) {
+			ok = false;
+		}
+		if (ok) {
+			choices = rvv_or(choices, EQ(rvv_vlmul(), UN(3, enc)));
+		}
+	}
+	if (!choices) {
+		choices = IL_FALSE;
+	}
+	RzILOpBool *vtype_ok = AND(INV(MSB(VARG("vtype"))), ULT(rvv_vsew(layout->xlen), UN(3, 4)));
+	/* Every operand's actual EEW must remain in [8,128].  128 is used only as
+	 * the result/source of integer widening; individual instruction helpers
+	 * impose the tighter FP and memory limits. */
+	int min_shift = layout->destination_eew_shift;
+	int max_shift = layout->destination_eew_shift;
+	if (layout->source1_base >= 0) {
+		min_shift = RZ_MIN(min_shift, layout->source1_eew_shift);
+		max_shift = RZ_MAX(max_shift, layout->source1_eew_shift);
+	}
+	if (layout->source2_base >= 0) {
+		min_shift = RZ_MIN(min_shift, layout->source2_eew_shift);
+		max_shift = RZ_MAX(max_shift, layout->source2_eew_shift);
+	}
+	RzILOpBool *width_ok = IL_TRUE;
+	if (min_shift < 0) {
+		width_ok = AND(width_ok, UGE(rvv_vsew(layout->xlen), UN(3, -min_shift)));
+	}
+	if (max_shift > 0) {
+		width_ok = AND(width_ok, ULE(rvv_vsew(layout->xlen), UN(3, 4 - max_shift)));
+	}
+	return AND(vtype_ok, AND(width_ok, choices));
+}

@@ -12,6 +12,7 @@
 #include "riscv_il_compressed.h"
 #include "riscv_il_fd_compressed.h"
 #include "riscv_il_priv.h"
+#include "riscv_il_v.h"
 
 static void label_ecall(RzILVM *vm, RzILOpEffect *op) {
 	// stub: ecall is handled at the analysis layer
@@ -323,6 +324,72 @@ static const RiscvInstructionLifter riscv_lifters[] = {
 	USE_LIFTER(c_addw, C_ADDW),
 	USE_LIFTER(c_addiw, C_ADDIW),
 	USE_LIFTER(c_subw, C_SUBW),
+	/* ---------------------------------- V extension ---------------------------------*/
+	// same-width integer vector-to-vector operations
+	USE_LIFTER(vadd_vv, VADD_VV),
+	USE_LIFTER(vsub_vv, VSUB_VV),
+	USE_LIFTER(vand_vv, VAND_VV),
+	USE_LIFTER(vor_vv, VOR_VV),
+	USE_LIFTER(vxor_vv, VXOR_VV),
+	USE_LIFTER(vsll_vv, VSLL_VV),
+	USE_LIFTER(vsrl_vv, VSRL_VV),
+	USE_LIFTER(vsra_vv, VSRA_VV),
+	USE_LIFTER(vminu_vv, VMINU_VV),
+	USE_LIFTER(vmin_vv, VMIN_VV),
+	USE_LIFTER(vmaxu_vv, VMAXU_VV),
+	USE_LIFTER(vmax_vv, VMAX_VV),
+	USE_LIFTER(vmul_vv, VMUL_VV),
+	USE_LIFTER(vmulh_vv, VMULH_VV),
+	USE_LIFTER(vmulhu_vv, VMULHU_VV),
+	USE_LIFTER(vmulhsu_vv, VMULHSU_VV),
+	USE_LIFTER(vdivu_vv, VDIVU_VV),
+	USE_LIFTER(vdiv_vv, VDIV_VV),
+	USE_LIFTER(vremu_vv, VREMU_VV),
+	USE_LIFTER(vrem_vv, VREM_VV),
+	USE_LIFTER(vmacc_vv, VMACC_VV),
+	USE_LIFTER(vnmsac_vv, VNMSAC_VV),
+	USE_LIFTER(vmadd_vv, VMADD_VV),
+	USE_LIFTER(vnmsub_vv, VNMSUB_VV),
+	USE_LIFTER(vaaddu_vv, VAADDU_VV),
+	USE_LIFTER(vaadd_vv, VAADD_VV),
+	USE_LIFTER(vasubu_vv, VASUBU_VV),
+	USE_LIFTER(vasub_vv, VASUB_VV),
+	USE_LIFTER(vssrl_vv, VSSRL_VV),
+	USE_LIFTER(vssra_vv, VSSRA_VV),
+	// widening and narrowing integer vector-to-vector operations
+	USE_LIFTER(vwaddu_vv, VWADDU_VV),
+	USE_LIFTER(vwadd_vv, VWADD_VV),
+	USE_LIFTER(vwsubu_vv, VWSUBU_VV),
+	USE_LIFTER(vwsub_vv, VWSUB_VV),
+	USE_LIFTER(vwaddu_wv, VWADDU_WV),
+	USE_LIFTER(vwadd_wv, VWADD_WV),
+	USE_LIFTER(vwsubu_wv, VWSUBU_WV),
+	USE_LIFTER(vwsub_wv, VWSUB_WV),
+	USE_LIFTER(vwmulu_vv, VWMULU_VV),
+	USE_LIFTER(vwmul_vv, VWMUL_VV),
+	USE_LIFTER(vwmulsu_vv, VWMULSU_VV),
+	USE_LIFTER(vwmaccu_vv, VWMACCU_VV),
+	USE_LIFTER(vwmacc_vv, VWMACC_VV),
+	USE_LIFTER(vwmaccsu_vv, VWMACCSU_VV),
+	USE_LIFTER(vnsrl_wv, VNSRL_WV),
+	USE_LIFTER(vnsra_wv, VNSRA_WV),
+	// integer extension
+	USE_LIFTER(vzext_vf2, VZEXT_VF2),
+	USE_LIFTER(vzext_vf4, VZEXT_VF4),
+	USE_LIFTER(vzext_vf8, VZEXT_VF8),
+	USE_LIFTER(vsext_vf2, VSEXT_VF2),
+	USE_LIFTER(vsext_vf4, VSEXT_VF4),
+	USE_LIFTER(vsext_vf8, VSEXT_VF8),
+	// configuration
+	USE_LIFTER(vsetvli, VSETVLI),
+	USE_LIFTER(vsetivli, VSETIVLI),
+	USE_LIFTER(vsetvl, VSETVL),
+	// moves
+	USE_LIFTER(vmv_v_v, VMV_V_V),
+	USE_LIFTER(vmv1r_v, VMV1R_V),
+	USE_LIFTER(vmv2r_v, VMV2R_V),
+	USE_LIFTER(vmv4r_v, VMV4R_V),
+	USE_LIFTER(vmv8r_v, VMV8R_V),
 	// ---------------------------------- Privileged instructions ---------------------------------
 	USE_LIFTER(csrrw, CSRRW),
 	USE_LIFTER(csrrs, CSRRS),
