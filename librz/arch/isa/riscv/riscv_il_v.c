@@ -12,11 +12,6 @@
 
 #include <rz_il/rz_il_opbuilder_begin.h>
 
-/* This file intentionally contains only integer vector-to-vector and
- * configuration lifting. The remaining RVV implementation is archived in the
- * commented-out riscv_il_v_GRAVEYARD.c until its instruction families can be
- * understood and refactored one at a time. */
-
 static const char *const RVV_BIT_OFFSET = "_rvv_bit_offset";
 static const char *const RVV_CHUNK = "_rvv_chunk";
 static const char *const RVV_CHUNK_BEGIN = "_rvv_chunk_begin";
@@ -43,6 +38,37 @@ static RzILOpBitVector *rvv_binary_operand(const char *source) {
 	return rz_riscv_rvv_extract_element(source, VARL(RVV_EEW_BIT_OFFSET), rvv_binary_width());
 }
 
+static RzILOpBitVector *rvv_mask_to_width(RzILOpBitVector *value, RzILOpBitVector *width) {
+	RzILOpBitVector *mask = SHIFTR0(LOGNOT(rz_riscv_rvv_element_const(0)),
+		SUB(rz_riscv_rvv_element_const(RVV_VLEN), width));
+	return LOGAND(value, mask);
+}
+
+/* RVV scalar integer operands are sign-extended from XLEN and then truncated
+ * to the operand EEW.  Keeping the upper container bits clear is important:
+ * the fixed RVV_VLEN-bit value is a storage convention, not a widened value. */
+static RzILOpBitVector *rvv_x_element_operand(RzAnalysis *analysis, cs_insn *insn,
+	unsigned operand_index, RzILOpBitVector *width) {
+	RzILOpBitVector *value = riscv_il_get_reg(analysis->bits,
+		insn->detail->riscv.operands[operand_index].reg);
+	value = CAST(RVV_VLEN, MSB(DUP(value)), value);
+	return rvv_mask_to_width(value, width);
+}
+
+static RzILOpBitVector *rvv_simm5_element_operand(cs_insn *insn,
+	unsigned operand_index, RzILOpBitVector *width) {
+	ut64 immediate = (ut64)insn->detail->riscv.operands[operand_index].imm & 0x1f;
+	RzILOpBitVector *value = UN(5, immediate);
+	value = CAST(RVV_VLEN, MSB(DUP(value)), value);
+	return rvv_mask_to_width(value, width);
+}
+
+static RzILOpBitVector *rvv_uimm5_element_operand(cs_insn *insn,
+	unsigned operand_index, RzILOpBitVector *width) {
+	ut64 immediate = (ut64)insn->detail->riscv.operands[operand_index].imm & 0x1f;
+	return rvv_mask_to_width(rz_riscv_rvv_element_const(immediate), width);
+}
+
 typedef enum {
 	RVV_MAC_VMACC,
 	RVV_MAC_VNMSAC,
@@ -50,9 +76,8 @@ typedef enum {
 	RVV_MAC_VNMSUB,
 } RvvMacOperation;
 
-static RzILOpBitVector *rvv_binary_mac_value(RvvMacOperation operation) {
-	RzILOpBitVector *source1 = rvv_binary_operand(RVV_SRC1_PHYREG);
-	RzILOpBitVector *source2 = rvv_binary_operand(RVV_SRC2_PHYREG);
+static RzILOpBitVector *rvv_binary_mac_value(RvvMacOperation operation,
+	RzILOpBitVector *source1, RzILOpBitVector *source2) {
 	RzILOpBitVector *old_destination = rvv_binary_operand(RVV_DST_PHYREG);
 	switch (operation) {
 	case RVV_MAC_VMACC:
@@ -99,11 +124,10 @@ static RzILOpBitVector *rvv_round_shift(RzILOpBitVector *value,
 	return ADD(shifted, increment);
 }
 
-static RzILOpBitVector *rvv_binary_average(RzAnalysis *analysis, bool subtract, bool sign) {
+static RzILOpBitVector *rvv_binary_average(RzAnalysis *analysis,
+	RzILOpBitVector *source1, RzILOpBitVector *source2, bool subtract, bool sign) {
 	/* Preserve the carry, borrow, or sign bit of the unrounded SEW+1 result. */
 	const ut32 intermediate_size = RVV_VLEN + 1;
-	RzILOpBitVector *source1 = rvv_binary_operand(RVV_SRC1_PHYREG);
-	RzILOpBitVector *source2 = rvv_binary_operand(RVV_SRC2_PHYREG);
 	if (sign) {
 		RzILOpBitVector *width = rvv_binary_width();
 		source1 = rz_riscv_rvv_element_sign_extend(source1, DUP(width));
@@ -116,9 +140,8 @@ static RzILOpBitVector *rvv_binary_average(RzAnalysis *analysis, bool subtract, 
 	return CAST(RVV_VLEN, IL_FALSE, rounded);
 }
 
-static RzILOpBitVector *rvv_binary_scaling_shift(RzAnalysis *analysis, bool arithmetic) {
-	RzILOpBitVector *value = rvv_binary_operand(RVV_SRC1_PHYREG);
-	RzILOpBitVector *shift = rvv_binary_operand(RVV_SRC2_PHYREG);
+static RzILOpBitVector *rvv_binary_scaling_shift(RzAnalysis *analysis,
+	RzILOpBitVector *value, RzILOpBitVector *shift, bool arithmetic) {
 	RzILOpBitVector *width = rvv_binary_width();
 	if (arithmetic) {
 		value = rz_riscv_rvv_element_sign_extend(value, DUP(width));
@@ -171,31 +194,23 @@ static const RvvBinaryEEWGroups *rvv_binary_eew_groups(const RvvOperandLayout *l
 }
 
 /**
- * Lift an elementwise vector-vector operation with ordinary vector data in
- * vd, vs2 and vs1. All three operands must have EEW = SEW, the destination
- * must not be a packed mask, and v0 may only be the optional predicate. The
- * result expression and optional effect are evaluated once per active lane;
- * they may reference the locals prepared by foreach_vec_element_lanewise().
- * The effect runs after depositing the lane result.
- *
- * This currently lifts vadd.vv, vsub.vv, vand.vv, vor.vv, vxor.vv, vsll.vv,
- * vsrl.vv, vsra.vv, vminu.vv, vmin.vv, vmaxu.vv, vmax.vv, vmul.vv,
- * vmulh.vv, vmulhu.vv, vmulhsu.vv, vdivu.vv, vdiv.vv, vremu.vv, vrem.vv,
- * vmacc.vv, vnmsac.vv, vmadd.vv, vnmsub.vv, vaaddu.vv, vaadd.vv,
- * vasubu.vv, vasub.vv, vssrl.vv and vssra.vv.
+ * Lift an equal-EEW elementwise operation with ordinary vector data in vd and
+ * vs2, plus an optional vector in vs1. A negative optional_vs1 denotes a
+ * scalar or immediate expression embedded directly in result. The operands
+ * all have EEW = SEW, the destination is not a packed mask, and v0 may only be
+ * the optional predicate. The result expression and optional effect are
+ * evaluated once per active lane and may reference locals prepared by
+ * foreach_vec_element_lanewise(). The effect runs after depositing the lane
+ * result.
  */
-static RzILOpEffect *rvv_lift_vv_elementwise_eew_equals_sew(RzAnalysis *analysis, cs_insn *insn,
+static RzILOpEffect *rvv_lift_elementwise_eew_equals_sew(RzAnalysis *analysis,
+	int vd, int vs2, int optional_vs1, bool masked,
 	RzILOpBitVector *result, RzILOpEffect *effect) {
-	cs_riscv *ri = &insn->detail->riscv;
-	bool masked = rvv_has_mask_operand(ri, 3);
-	int vd = rvv_vreg_index(ri->operands[0].reg);
-	int vs2 = rvv_vreg_index(ri->operands[1].reg);
-	int vs1 = rvv_vreg_index(ri->operands[2].reg);
 	RvvOperandLayout layout = {
 		.xlen = analysis->bits,
 		.destination_base = vd,
 		.source1_base = vs2,
-		.source2_base = vs1,
+		.source2_base = optional_vs1,
 		.masked = masked,
 	};
 	RzILOpBool *legal = rvv_layout_legal(&layout);
@@ -208,9 +223,39 @@ static RzILOpEffect *rvv_lift_vv_elementwise_eew_equals_sew(RzAnalysis *analysis
 	const RvvBinaryEEWGroups *eew_groups = rvv_binary_eew_groups(&layout);
 	RvvOperandsEEWInfo eew_info = { .relative_size = eew_groups->relative_size };
 	return BRANCH(legal,
-		foreach_vec_element_lanewise(analysis, vd, vs2, vs1, eew_info,
+		foreach_vec_element_lanewise(analysis, vd, vs2, optional_vs1, eew_info,
 			RVV_LANEWISE_EFFECT_ONE_ELEMENT, masked, update),
 		NOP());
+}
+
+static RzILOpEffect *rvv_lift_vv_elementwise_eew_equals_sew(RzAnalysis *analysis, cs_insn *insn,
+	RzILOpBitVector *result, RzILOpEffect *effect) {
+	cs_riscv *ri = &insn->detail->riscv;
+	return rvv_lift_elementwise_eew_equals_sew(analysis,
+		rvv_vreg_index(ri->operands[0].reg),
+		rvv_vreg_index(ri->operands[1].reg),
+		rvv_vreg_index(ri->operands[2].reg),
+		rvv_has_mask_operand(ri, 3), result, effect);
+}
+
+/* Ordinary .vx forms use vd, vs2, rs1. MAC forms use vd, rs1, vs2,
+ * hence vector_operand is explicit rather than assumed to be operand 1. */
+static RzILOpEffect *rvv_lift_vx_elementwise_eew_equals_sew(RzAnalysis *analysis, cs_insn *insn,
+	unsigned vector_operand, RzILOpBitVector *result, RzILOpEffect *effect) {
+	cs_riscv *ri = &insn->detail->riscv;
+	return rvv_lift_elementwise_eew_equals_sew(analysis,
+		rvv_vreg_index(ri->operands[0].reg),
+		rvv_vreg_index(ri->operands[vector_operand].reg), -1,
+		rvv_has_mask_operand(ri, 3), result, effect);
+}
+
+static RzILOpEffect *rvv_lift_vi_elementwise_eew_equals_sew(RzAnalysis *analysis, cs_insn *insn,
+	RzILOpBitVector *result, RzILOpEffect *effect) {
+	cs_riscv *ri = &insn->detail->riscv;
+	return rvv_lift_elementwise_eew_equals_sew(analysis,
+		rvv_vreg_index(ri->operands[0].reg),
+		rvv_vreg_index(ri->operands[1].reg), -1,
+		rvv_has_mask_operand(ri, 3), result, effect);
 }
 
 typedef enum {
@@ -232,7 +277,8 @@ static bool rvv_mixed_width_operand_is_large(RvvMixedWidthBinaryLayout width_lay
 }
 
 static RzILOpBitVector *rvv_mixed_width_operand_width(RvvMixedWidthBinaryLayout width_layout, RvvOperandRole operand) {
-	return VARL(rvv_mixed_width_operand_is_large(width_layout, operand) ? RVV_LARGE_EEW : RVV_SMALL_EEW);
+	return CAST(RVV_VLEN, IL_FALSE,
+		VARL(rvv_mixed_width_operand_is_large(width_layout, operand) ? RVV_LARGE_EEW : RVV_SMALL_EEW));
 }
 
 static RzILOpBitVector *rvv_mixed_width_operand_offset(RvvMixedWidthBinaryLayout width_layout, RvvOperandRole operand) {
@@ -247,9 +293,7 @@ static RzILOpBitVector *rvv_mixed_width_binary_operand(RvvMixedWidthBinaryLayout
 }
 
 static RzILOpBitVector *rvv_mixed_width_add_sub(RvvMixedWidthBinaryLayout width_layout,
-	bool subtract, bool sign_extend) {
-	RzILOpBitVector *source1 = rvv_mixed_width_binary_operand(width_layout, RVV_OPERAND_SRC1, RVV_SRC1_PHYREG);
-	RzILOpBitVector *source2 = rvv_mixed_width_binary_operand(width_layout, RVV_OPERAND_SRC2, RVV_SRC2_PHYREG);
+	RzILOpBitVector *source1, RzILOpBitVector *source2, bool subtract, bool sign_extend) {
 	if (sign_extend) {
 		source1 = rz_riscv_rvv_element_sign_extend(source1,
 			rvv_mixed_width_operand_width(width_layout, RVV_OPERAND_SRC1));
@@ -260,9 +304,8 @@ static RzILOpBitVector *rvv_mixed_width_add_sub(RvvMixedWidthBinaryLayout width_
 }
 
 static RzILOpBitVector *rvv_mixed_width_multiply(RvvMixedWidthBinaryLayout width_layout,
+	RzILOpBitVector *source1, RzILOpBitVector *source2,
 	bool source1_signed, bool source2_signed) {
-	RzILOpBitVector *source1 = rvv_mixed_width_binary_operand(width_layout, RVV_OPERAND_SRC1, RVV_SRC1_PHYREG);
-	RzILOpBitVector *source2 = rvv_mixed_width_binary_operand(width_layout, RVV_OPERAND_SRC2, RVV_SRC2_PHYREG);
 	if (source1_signed) {
 		source1 = rz_riscv_rvv_element_sign_extend(source1,
 			rvv_mixed_width_operand_width(width_layout, RVV_OPERAND_SRC1));
@@ -275,36 +318,31 @@ static RzILOpBitVector *rvv_mixed_width_multiply(RvvMixedWidthBinaryLayout width
 }
 
 static RzILOpBitVector *rvv_mixed_width_multiply_accumulate(RvvMixedWidthBinaryLayout width_layout,
+	RzILOpBitVector *source1, RzILOpBitVector *source2,
 	bool source1_signed, bool source2_signed) {
 	return ADD(
-		rvv_mixed_width_multiply(width_layout, source1_signed, source2_signed),
+		rvv_mixed_width_multiply(width_layout, source1, source2, source1_signed, source2_signed),
 		rvv_mixed_width_binary_operand(width_layout, RVV_OPERAND_DST, RVV_DST_PHYREG));
 }
 
-static RzILOpBitVector *rvv_mixed_width_shift_right(RvvMixedWidthBinaryLayout width_layout, bool arithmetic) {
-	RzILOpBitVector *source1 = rvv_mixed_width_binary_operand(width_layout, RVV_OPERAND_SRC1, RVV_SRC1_PHYREG);
-	RzILOpBitVector *source2 = rvv_mixed_width_binary_operand(width_layout, RVV_OPERAND_SRC2, RVV_SRC2_PHYREG);
+static RzILOpBitVector *rvv_mixed_width_shift_right(RvvMixedWidthBinaryLayout width_layout,
+	RzILOpBitVector *source1, RzILOpBitVector *source2, bool arithmetic) {
 	RzILOpBitVector *source1_width = rvv_mixed_width_operand_width(width_layout, RVV_OPERAND_SRC1);
 	return arithmetic
 		? rz_riscv_rvv_binary_sra(source1, source2, source1_width)
 		: rz_riscv_rvv_binary_srl(source1, source2, source1_width);
 }
 
-static RzILOpEffect *rvv_lift_mixed_width_binary(RzAnalysis *analysis, cs_insn *insn,
+static RzILOpEffect *rvv_lift_mixed_width_binary_core(RzAnalysis *analysis,
+	int vd, int vs2, int optional_vs1, bool masked,
 	RvvMixedWidthBinaryLayout width_layout, RzILOpBitVector *value) {
-	cs_riscv *ri = &insn->detail->riscv;
-	bool masked = rvv_has_mask_operand(ri, 3);
-	int vd = rvv_vreg_index(ri->operands[0].reg);
-	int vs2 = rvv_vreg_index(ri->operands[1].reg);
-	int vs1 = rvv_vreg_index(ri->operands[2].reg);
-
 	RvvOperandLayout layout = {
 		.xlen = analysis->bits,
 		.destination_base = vd,
 		.destination_eew_shift = rvv_mixed_width_operand_is_large(width_layout, RVV_OPERAND_DST),
 		.source1_base = vs2,
 		.source1_eew_shift = rvv_mixed_width_operand_is_large(width_layout, RVV_OPERAND_SRC1),
-		.source2_base = vs1,
+		.source2_base = optional_vs1,
 		.source2_eew_shift = rvv_mixed_width_operand_is_large(width_layout, RVV_OPERAND_SRC2),
 		.masked = masked,
 	};
@@ -335,27 +373,50 @@ static RzILOpEffect *rvv_lift_mixed_width_binary(RzAnalysis *analysis, cs_insn *
 		},
 	};
 	return BRANCH(legal,
-		foreach_vec_element_lanewise(analysis, vd, vs2, vs1, eew_info,
+		foreach_vec_element_lanewise(analysis, vd, vs2, optional_vs1, eew_info,
 			RVV_LANEWISE_EFFECT_ONE_ELEMENT, masked, update),
 		NOP());
 }
 
+static RzILOpEffect *rvv_lift_vv_mixed_width_binary(RzAnalysis *analysis, cs_insn *insn,
+	RvvMixedWidthBinaryLayout width_layout, RzILOpBitVector *value) {
+	cs_riscv *ri = &insn->detail->riscv;
+	return rvv_lift_mixed_width_binary_core(analysis,
+		rvv_vreg_index(ri->operands[0].reg),
+		rvv_vreg_index(ri->operands[1].reg),
+		rvv_vreg_index(ri->operands[2].reg),
+		rvv_has_mask_operand(ri, 3), width_layout, value);
+}
+
+static RzILOpEffect *rvv_lift_vx_mixed_width_binary(RzAnalysis *analysis, cs_insn *insn,
+	unsigned vector_operand, RvvMixedWidthBinaryLayout width_layout, RzILOpBitVector *value) {
+	cs_riscv *ri = &insn->detail->riscv;
+	return rvv_lift_mixed_width_binary_core(analysis,
+		rvv_vreg_index(ri->operands[0].reg),
+		rvv_vreg_index(ri->operands[vector_operand].reg), -1,
+		rvv_has_mask_operand(ri, 3), width_layout, value);
+}
+
+static RzILOpEffect *rvv_lift_vi_mixed_width_binary(RzAnalysis *analysis, cs_insn *insn,
+	RvvMixedWidthBinaryLayout width_layout, RzILOpBitVector *value) {
+	cs_riscv *ri = &insn->detail->riscv;
+	return rvv_lift_mixed_width_binary_core(analysis,
+		rvv_vreg_index(ri->operands[0].reg),
+		rvv_vreg_index(ri->operands[1].reg), -1,
+		rvv_has_mask_operand(ri, 3), width_layout, value);
+}
+
 static RzILOpEffect *rvv_lift_integer_extend(RzAnalysis *analysis, cs_insn *insn, unsigned factor, bool sign_extend) {
 	cs_riscv *ri = &insn->detail->riscv;
-	if (ri->op_count < 2 || ri->operands[0].type != RISCV_OP_REG || ri->operands[1].type != RISCV_OP_REG) {
-		return NULL;
-	}
+
 	bool masked = rvv_has_mask_operand(ri, 2);
-	if (ri->op_count != 2 && !masked) {
-		return NULL;
-	}
+
 	int vd = rvv_vreg_index(ri->operands[0].reg);
 	int vs2 = rvv_vreg_index(ri->operands[1].reg);
-	if (vd < 0 || vs2 < 0) {
-		return NULL;
-	}
+
 	int shift = factor == 2 ? 1 : factor == 4 ? 2
 						  : 3;
+
 	RvvOperandLayout layout = {
 		.xlen = analysis->bits,
 		.destination_base = vd,
@@ -391,14 +452,10 @@ static RzILOpEffect *rvv_lift_integer_extend(RzAnalysis *analysis, cs_insn *insn
 
 static RzILOpEffect *rvv_lift_vector_move(RzAnalysis *analysis, cs_insn *insn) {
 	cs_riscv *ri = &insn->detail->riscv;
-	if (ri->op_count != 2 || ri->operands[0].type != RISCV_OP_REG || ri->operands[1].type != RISCV_OP_REG) {
-		return NULL;
-	}
+
 	int vd = rvv_vreg_index(ri->operands[0].reg);
 	int source = rvv_vreg_index(ri->operands[1].reg);
-	if (vd < 0 || source < 0) {
-		return NULL;
-	}
+
 	RvvOperandLayout layout = {
 		.xlen = analysis->bits,
 		.destination_base = vd,
@@ -449,14 +506,10 @@ static RzILOpEffect *rvv_copy_remaining_whole_registers(int vd, int vs2, unsigne
 
 static RzILOpEffect *rvv_lift_whole_move(RzAnalysis *analysis, cs_insn *insn, unsigned nregs) {
 	cs_riscv *ri = &insn->detail->riscv;
-	if (ri->op_count != 2 || ri->operands[0].type != RISCV_OP_REG || ri->operands[1].type != RISCV_OP_REG) {
-		return NULL;
-	}
+
 	int vd = rvv_vreg_index(ri->operands[0].reg);
 	int vs2 = rvv_vreg_index(ri->operands[1].reg);
-	if (vd < 0 || vs2 < 0) {
-		return NULL;
-	}
+
 	if (!is_valid_base_for_group(vd, nregs == 1 ? 0 : nregs == 2 ? 1
 			    : nregs == 4                             ? 2
 								     : 3) ||
@@ -499,7 +552,8 @@ static RzILOpBitVector *rvv_vlmax(ut32 xlen, RzILOpBitVector *vtype) {
 	RzILOpBitVector *lmul = CAST(3, IL_FALSE, DUP(vtype));
 	RzILOpBitVector *base = ITE(EQ(DUP(lmul), UN(3, 1)), UN(xlen, 128),
 		ITE(EQ(DUP(lmul), UN(3, 2)), UN(xlen, 256), ITE(EQ(DUP(lmul), UN(3, 3)), UN(xlen, 512), ITE(EQ(DUP(lmul), UN(3, 5)), UN(xlen, 8), ITE(EQ(DUP(lmul), UN(3, 6)), UN(xlen, 16), ITE(EQ(lmul, UN(3, 7)), UN(xlen, 32), UN(xlen, 64)))))));
-	return SHIFTR0(base, CAST(xlen, IL_FALSE, SHIFTR0(vtype, UN(xlen, 3))));
+	RzILOpBitVector *vsew = CAST(3, IL_FALSE, SHIFTR0(vtype, UN(xlen, 3)));
+	return SHIFTR0(base, CAST(xlen, IL_FALSE, vsew));
 }
 
 static RzILOpEffect *rvv_set_config(RzAnalysis *analysis, uint32_t rd,
@@ -518,20 +572,15 @@ static RzILOpEffect *rvv_set_config(RzAnalysis *analysis, uint32_t rd,
 	RzILOpBitVector *vlmax = rvv_vlmax(analysis->bits, DUP(vtype));
 	RzILOpBitVector *vl = ITE(ULE(DUP(avl), DUP(vlmax)), avl, vlmax);
 	RzILOpBitVector *vill = UN(analysis->bits, analysis->bits == 64 ? (1ULL << 63) : (1ULL << 31));
-	/* Project policy (LIFTING_VEC_RVV.md): configuration does not clear vstart. */
-	return BRANCH(legal,
-		SEQ3(riscv_il_set_reg(rd, DUP(vl)), SETG("vl", vl), SETG("vtype", vtype)),
-		SEQ3(riscv_il_set_reg(rd, UN(analysis->bits, 0)), SETG("vl", UN(analysis->bits, 0)), SETG("vtype", vill)));
+	return SEQ2(
+		BRANCH(legal,
+			SEQ3(riscv_il_set_reg(rd, DUP(vl)), SETG("vl", vl), SETG("vtype", vtype)),
+			SEQ3(riscv_il_set_reg(rd, UN(analysis->bits, 0)), SETG("vl", UN(analysis->bits, 0)), SETG("vtype", vill))),
+		SETG("vstart", UN(analysis->bits, 0)));
 }
 
-static RzILOpEffect *rvv_lift_config_register_avl(RzAnalysis *analysis, cs_insn *insn,
-	bool register_vtype) {
+static RzILOpEffect *rvv_lift_config_register_avl(RzAnalysis *analysis, cs_insn *insn, bool register_vtype) {
 	cs_riscv *ri = &insn->detail->riscv;
-	if (ri->op_count != 3 || ri->operands[0].type != RISCV_OP_REG ||
-		ri->operands[1].type != RISCV_OP_REG ||
-		ri->operands[2].type != (register_vtype ? RISCV_OP_REG : RISCV_OP_IMM)) {
-		return NULL;
-	}
 	bool rd_is_zero = ri->operands[0].reg == RISCV_REG_X0;
 	bool rs1_is_zero = ri->operands[1].reg == RISCV_REG_X0;
 	RzILOpBitVector *vtype = register_vtype
@@ -552,10 +601,6 @@ static RzILOpEffect *rvv_lift_config_register_avl(RzAnalysis *analysis, cs_insn 
 
 static RzILOpEffect *rvv_lift_config_immediate_avl(RzAnalysis *analysis, cs_insn *insn) {
 	cs_riscv *ri = &insn->detail->riscv;
-	if (ri->op_count != 3 || ri->operands[0].type != RISCV_OP_REG ||
-		ri->operands[1].type != RISCV_OP_IMM || ri->operands[2].type != RISCV_OP_IMM) {
-		return NULL;
-	}
 	return rvv_set_config(analysis, ri->operands[0].reg,
 		UN(analysis->bits, ri->operands[1].imm & 0x1f),
 		UN(analysis->bits, ri->operands[2].imm), IL_TRUE);
@@ -570,77 +615,178 @@ static RzILOpEffect *rvv_lift_config_immediate_avl(RzAnalysis *analysis, cs_insn
 		return (lift); \
 	}
 
-#define DEFINE_RVV_BINARY_LIFTER(lifter_name, operation_name) \
-	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vv_elementwise_eew_equals_sew(analysis, insn, rz_riscv_rvv_binary_##operation_name(rvv_binary_operand(RVV_SRC1_PHYREG), rvv_binary_operand(RVV_SRC2_PHYREG), rvv_binary_width()), NULL))
+#define RVV_BINARY_VALUE(operation_name, source1, source2) \
+	rz_riscv_rvv_binary_##operation_name(source1, source2, rvv_binary_width())
 
-#define DEFINE_RVV_MAC_LIFTER(lifter_name, operation) \
-	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vv_elementwise_eew_equals_sew(analysis, insn, rvv_binary_mac_value(operation), NULL))
+#define DEFINE_RVV_VV_BINARY_LIFTER(lifter_name, operation_name) \
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vv_elementwise_eew_equals_sew(analysis, insn, RVV_BINARY_VALUE(operation_name, rvv_binary_operand(RVV_SRC1_PHYREG), rvv_binary_operand(RVV_SRC2_PHYREG)), NULL))
 
-#define DEFINE_RVV_AVERAGE_LIFTER(lifter_name, subtract, sign) \
-	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vv_elementwise_eew_equals_sew(analysis, insn, rvv_binary_average(analysis, subtract, sign), NULL))
+#define DEFINE_RVV_VX_BINARY_LIFTER(lifter_name, operation_name) \
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vx_elementwise_eew_equals_sew(analysis, insn, 1, RVV_BINARY_VALUE(operation_name, rvv_binary_operand(RVV_SRC1_PHYREG), rvv_x_element_operand(analysis, insn, 2, rvv_binary_width())), NULL))
 
-#define DEFINE_RVV_SCALING_SHIFT_LIFTER(lifter_name, arithmetic) \
-	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vv_elementwise_eew_equals_sew(analysis, insn, rvv_binary_scaling_shift(analysis, arithmetic), NULL))
+#define DEFINE_RVV_VI_BINARY_LIFTER(lifter_name, operation_name, immediate_builder) \
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vi_elementwise_eew_equals_sew(analysis, insn, RVV_BINARY_VALUE(operation_name, rvv_binary_operand(RVV_SRC1_PHYREG), immediate_builder(insn, 2, rvv_binary_width())), NULL))
 
-#define DEFINE_RVV_MIXED_ADD_SUB_LIFTER(lifter_name, width_layout, subtract, sign_extend) \
-	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_mixed_width_binary(analysis, insn, width_layout, rvv_mixed_width_add_sub(width_layout, subtract, sign_extend)))
+#define DEFINE_RVV_VV_MAC_LIFTER(lifter_name, operation) \
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vv_elementwise_eew_equals_sew(analysis, insn, rvv_binary_mac_value(operation, rvv_binary_operand(RVV_SRC1_PHYREG), rvv_binary_operand(RVV_SRC2_PHYREG)), NULL))
 
-#define DEFINE_RVV_MIXED_MULTIPLY_LIFTER(lifter_name, source1_signed, source2_signed) \
-	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_mixed_width_binary(analysis, insn, RVV_BINARY_WIDEN, rvv_mixed_width_multiply(RVV_BINARY_WIDEN, source1_signed, source2_signed)))
+#define DEFINE_RVV_VX_MAC_LIFTER(lifter_name, operation) \
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vx_elementwise_eew_equals_sew(analysis, insn, 2, rvv_binary_mac_value(operation, rvv_x_element_operand(analysis, insn, 1, rvv_binary_width()), rvv_binary_operand(RVV_SRC1_PHYREG)), NULL))
 
-#define DEFINE_RVV_MIXED_MAC_LIFTER(lifter_name, source1_signed, source2_signed) \
-	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_mixed_width_binary(analysis, insn, RVV_BINARY_WIDEN, rvv_mixed_width_multiply_accumulate(RVV_BINARY_WIDEN, source1_signed, source2_signed)))
+#define DEFINE_RVV_VV_AVERAGE_LIFTER(lifter_name, subtract, sign) \
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vv_elementwise_eew_equals_sew(analysis, insn, rvv_binary_average(analysis, rvv_binary_operand(RVV_SRC1_PHYREG), rvv_binary_operand(RVV_SRC2_PHYREG), subtract, sign), NULL))
 
-#define DEFINE_RVV_NARROW_SHIFT_LIFTER(lifter_name, arithmetic) \
-	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_mixed_width_binary(analysis, insn, RVV_BINARY_NARROW, rvv_mixed_width_shift_right(RVV_BINARY_NARROW, arithmetic)))
+#define DEFINE_RVV_VX_AVERAGE_LIFTER(lifter_name, subtract, sign) \
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vx_elementwise_eew_equals_sew(analysis, insn, 1, rvv_binary_average(analysis, rvv_binary_operand(RVV_SRC1_PHYREG), rvv_x_element_operand(analysis, insn, 2, rvv_binary_width()), subtract, sign), NULL))
 
-DEFINE_RVV_BINARY_LIFTER(vadd_vv, add)
-DEFINE_RVV_BINARY_LIFTER(vsub_vv, sub)
-DEFINE_RVV_BINARY_LIFTER(vand_vv, and)
-DEFINE_RVV_BINARY_LIFTER(vor_vv, or)
-DEFINE_RVV_BINARY_LIFTER(vxor_vv, xor)
-DEFINE_RVV_BINARY_LIFTER(vsll_vv, sll)
-DEFINE_RVV_BINARY_LIFTER(vsrl_vv, srl)
-DEFINE_RVV_BINARY_LIFTER(vsra_vv, sra)
-DEFINE_RVV_BINARY_LIFTER(vminu_vv, minu)
-DEFINE_RVV_BINARY_LIFTER(vmin_vv, min)
-DEFINE_RVV_BINARY_LIFTER(vmaxu_vv, maxu)
-DEFINE_RVV_BINARY_LIFTER(vmax_vv, max)
-DEFINE_RVV_BINARY_LIFTER(vmul_vv, mul)
-DEFINE_RVV_BINARY_LIFTER(vmulh_vv, mulh)
-DEFINE_RVV_BINARY_LIFTER(vmulhu_vv, mulhu)
-DEFINE_RVV_BINARY_LIFTER(vmulhsu_vv, mulhsu)
-DEFINE_RVV_BINARY_LIFTER(vdivu_vv, divu)
-DEFINE_RVV_BINARY_LIFTER(vdiv_vv, div)
-DEFINE_RVV_BINARY_LIFTER(vremu_vv, remu)
-DEFINE_RVV_BINARY_LIFTER(vrem_vv, rem)
-DEFINE_RVV_MAC_LIFTER(vmacc_vv, RVV_MAC_VMACC)
-DEFINE_RVV_MAC_LIFTER(vnmsac_vv, RVV_MAC_VNMSAC)
-DEFINE_RVV_MAC_LIFTER(vmadd_vv, RVV_MAC_VMADD)
-DEFINE_RVV_MAC_LIFTER(vnmsub_vv, RVV_MAC_VNMSUB)
-DEFINE_RVV_AVERAGE_LIFTER(vaaddu_vv, false, false)
-DEFINE_RVV_AVERAGE_LIFTER(vaadd_vv, false, true)
-DEFINE_RVV_AVERAGE_LIFTER(vasubu_vv, true, false)
-DEFINE_RVV_AVERAGE_LIFTER(vasub_vv, true, true)
-DEFINE_RVV_SCALING_SHIFT_LIFTER(vssrl_vv, false)
-DEFINE_RVV_SCALING_SHIFT_LIFTER(vssra_vv, true)
+#define DEFINE_RVV_VV_SCALING_SHIFT_LIFTER(lifter_name, arithmetic) \
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vv_elementwise_eew_equals_sew(analysis, insn, rvv_binary_scaling_shift(analysis, rvv_binary_operand(RVV_SRC1_PHYREG), rvv_binary_operand(RVV_SRC2_PHYREG), arithmetic), NULL))
 
-DEFINE_RVV_MIXED_ADD_SUB_LIFTER(vwaddu_vv, RVV_BINARY_WIDEN, false, false)
-DEFINE_RVV_MIXED_ADD_SUB_LIFTER(vwadd_vv, RVV_BINARY_WIDEN, false, true)
-DEFINE_RVV_MIXED_ADD_SUB_LIFTER(vwsubu_vv, RVV_BINARY_WIDEN, true, false)
-DEFINE_RVV_MIXED_ADD_SUB_LIFTER(vwsub_vv, RVV_BINARY_WIDEN, true, true)
-DEFINE_RVV_MIXED_ADD_SUB_LIFTER(vwaddu_wv, RVV_BINARY_WIDEN_WIDE_SOURCE, false, false)
-DEFINE_RVV_MIXED_ADD_SUB_LIFTER(vwadd_wv, RVV_BINARY_WIDEN_WIDE_SOURCE, false, true)
-DEFINE_RVV_MIXED_ADD_SUB_LIFTER(vwsubu_wv, RVV_BINARY_WIDEN_WIDE_SOURCE, true, false)
-DEFINE_RVV_MIXED_ADD_SUB_LIFTER(vwsub_wv, RVV_BINARY_WIDEN_WIDE_SOURCE, true, true)
-DEFINE_RVV_MIXED_MULTIPLY_LIFTER(vwmulu_vv, false, false)
-DEFINE_RVV_MIXED_MULTIPLY_LIFTER(vwmul_vv, true, true)
-DEFINE_RVV_MIXED_MULTIPLY_LIFTER(vwmulsu_vv, true, false)
-DEFINE_RVV_MIXED_MAC_LIFTER(vwmaccu_vv, false, false)
-DEFINE_RVV_MIXED_MAC_LIFTER(vwmacc_vv, true, true)
-DEFINE_RVV_MIXED_MAC_LIFTER(vwmaccsu_vv, true, false)
-DEFINE_RVV_NARROW_SHIFT_LIFTER(vnsrl_wv, false)
-DEFINE_RVV_NARROW_SHIFT_LIFTER(vnsra_wv, true)
+#define DEFINE_RVV_VX_SCALING_SHIFT_LIFTER(lifter_name, arithmetic) \
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vx_elementwise_eew_equals_sew(analysis, insn, 1, rvv_binary_scaling_shift(analysis, rvv_binary_operand(RVV_SRC1_PHYREG), rvv_x_element_operand(analysis, insn, 2, rvv_binary_width()), arithmetic), NULL))
+
+#define DEFINE_RVV_VI_SCALING_SHIFT_LIFTER(lifter_name, arithmetic) \
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vi_elementwise_eew_equals_sew(analysis, insn, rvv_binary_scaling_shift(analysis, rvv_binary_operand(RVV_SRC1_PHYREG), rvv_uimm5_element_operand(insn, 2, rvv_binary_width()), arithmetic), NULL))
+
+#define RVV_MIXED_VECTOR(width_layout, operand, source) \
+	rvv_mixed_width_binary_operand(width_layout, operand, source)
+#define RVV_MIXED_SCALAR(width_layout, operand, scalar_pos) \
+	rvv_x_element_operand(analysis, insn, scalar_pos, rvv_mixed_width_operand_width(width_layout, operand))
+
+#define DEFINE_RVV_VV_MIXED_ADD_SUB_LIFTER(lifter_name, width_layout, subtract, sign_extend) \
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vv_mixed_width_binary(analysis, insn, width_layout, rvv_mixed_width_add_sub(width_layout, RVV_MIXED_VECTOR(width_layout, RVV_OPERAND_SRC1, RVV_SRC1_PHYREG), RVV_MIXED_VECTOR(width_layout, RVV_OPERAND_SRC2, RVV_SRC2_PHYREG), subtract, sign_extend)))
+
+#define DEFINE_RVV_VX_MIXED_ADD_SUB_LIFTER(lifter_name, width_layout, subtract, sign_extend) \
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vx_mixed_width_binary(analysis, insn, 1, width_layout, rvv_mixed_width_add_sub(width_layout, RVV_MIXED_VECTOR(width_layout, RVV_OPERAND_SRC1, RVV_SRC1_PHYREG), RVV_MIXED_SCALAR(width_layout, RVV_OPERAND_SRC2, 2), subtract, sign_extend)))
+
+#define DEFINE_RVV_VV_MIXED_MULTIPLY_LIFTER(lifter_name, source1_signed, source2_signed) \
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vv_mixed_width_binary(analysis, insn, RVV_BINARY_WIDEN, rvv_mixed_width_multiply(RVV_BINARY_WIDEN, RVV_MIXED_VECTOR(RVV_BINARY_WIDEN, RVV_OPERAND_SRC1, RVV_SRC1_PHYREG), RVV_MIXED_VECTOR(RVV_BINARY_WIDEN, RVV_OPERAND_SRC2, RVV_SRC2_PHYREG), source1_signed, source2_signed)))
+
+#define DEFINE_RVV_VX_MIXED_MULTIPLY_LIFTER(lifter_name, source1_signed, source2_signed) \
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vx_mixed_width_binary(analysis, insn, 1, RVV_BINARY_WIDEN, rvv_mixed_width_multiply(RVV_BINARY_WIDEN, RVV_MIXED_VECTOR(RVV_BINARY_WIDEN, RVV_OPERAND_SRC1, RVV_SRC1_PHYREG), RVV_MIXED_SCALAR(RVV_BINARY_WIDEN, RVV_OPERAND_SRC2, 2), source1_signed, source2_signed)))
+
+#define DEFINE_RVV_VV_MIXED_MAC_LIFTER(lifter_name, source1_signed, source2_signed) \
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vv_mixed_width_binary(analysis, insn, RVV_BINARY_WIDEN, rvv_mixed_width_multiply_accumulate(RVV_BINARY_WIDEN, RVV_MIXED_VECTOR(RVV_BINARY_WIDEN, RVV_OPERAND_SRC1, RVV_SRC1_PHYREG), RVV_MIXED_VECTOR(RVV_BINARY_WIDEN, RVV_OPERAND_SRC2, RVV_SRC2_PHYREG), source1_signed, source2_signed)))
+
+#define DEFINE_RVV_VX_MIXED_MAC_LIFTER(lifter_name, vector_signed, scalar_signed) \
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vx_mixed_width_binary(analysis, insn, 2, RVV_BINARY_WIDEN, rvv_mixed_width_multiply_accumulate(RVV_BINARY_WIDEN, RVV_MIXED_VECTOR(RVV_BINARY_WIDEN, RVV_OPERAND_SRC1, RVV_SRC1_PHYREG), RVV_MIXED_SCALAR(RVV_BINARY_WIDEN, RVV_OPERAND_SRC2, 1), vector_signed, scalar_signed)))
+
+#define DEFINE_RVV_VV_NARROW_SHIFT_LIFTER(lifter_name, arithmetic) \
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vv_mixed_width_binary(analysis, insn, RVV_BINARY_NARROW, rvv_mixed_width_shift_right(RVV_BINARY_NARROW, RVV_MIXED_VECTOR(RVV_BINARY_NARROW, RVV_OPERAND_SRC1, RVV_SRC1_PHYREG), RVV_MIXED_VECTOR(RVV_BINARY_NARROW, RVV_OPERAND_SRC2, RVV_SRC2_PHYREG), arithmetic)))
+
+#define DEFINE_RVV_VX_NARROW_SHIFT_LIFTER(lifter_name, arithmetic) \
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vx_mixed_width_binary(analysis, insn, 1, RVV_BINARY_NARROW, rvv_mixed_width_shift_right(RVV_BINARY_NARROW, RVV_MIXED_VECTOR(RVV_BINARY_NARROW, RVV_OPERAND_SRC1, RVV_SRC1_PHYREG), RVV_MIXED_SCALAR(RVV_BINARY_NARROW, RVV_OPERAND_SRC2, 2), arithmetic)))
+
+#define DEFINE_RVV_VI_NARROW_SHIFT_LIFTER(lifter_name, arithmetic) \
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vi_mixed_width_binary(analysis, insn, RVV_BINARY_NARROW, rvv_mixed_width_shift_right(RVV_BINARY_NARROW, RVV_MIXED_VECTOR(RVV_BINARY_NARROW, RVV_OPERAND_SRC1, RVV_SRC1_PHYREG), rvv_uimm5_element_operand(insn, 2, rvv_mixed_width_operand_width(RVV_BINARY_NARROW, RVV_OPERAND_SRC2)), arithmetic)))
+
+DEFINE_RVV_VV_BINARY_LIFTER(vadd_vv, add)
+DEFINE_RVV_VX_BINARY_LIFTER(vadd_vx, add)
+DEFINE_RVV_VI_BINARY_LIFTER(vadd_vi, add, rvv_simm5_element_operand)
+DEFINE_RVV_VV_BINARY_LIFTER(vsub_vv, sub)
+DEFINE_RVV_VX_BINARY_LIFTER(vsub_vx, sub)
+DEFINE_RVV_LIFTER(vrsub_vx, rvv_lift_vx_elementwise_eew_equals_sew(analysis, insn, 1, RVV_BINARY_VALUE(sub, rvv_x_element_operand(analysis, insn, 2, rvv_binary_width()), rvv_binary_operand(RVV_SRC1_PHYREG)), NULL))
+DEFINE_RVV_LIFTER(vrsub_vi, rvv_lift_vi_elementwise_eew_equals_sew(analysis, insn, RVV_BINARY_VALUE(sub, rvv_simm5_element_operand(insn, 2, rvv_binary_width()), rvv_binary_operand(RVV_SRC1_PHYREG)), NULL))
+DEFINE_RVV_VV_BINARY_LIFTER(vand_vv, and)
+DEFINE_RVV_VX_BINARY_LIFTER(vand_vx, and)
+DEFINE_RVV_VI_BINARY_LIFTER(vand_vi, and, rvv_simm5_element_operand)
+DEFINE_RVV_VV_BINARY_LIFTER(vor_vv, or)
+DEFINE_RVV_VX_BINARY_LIFTER(vor_vx, or)
+DEFINE_RVV_VI_BINARY_LIFTER(vor_vi, or, rvv_simm5_element_operand)
+DEFINE_RVV_VV_BINARY_LIFTER(vxor_vv, xor)
+DEFINE_RVV_VX_BINARY_LIFTER(vxor_vx, xor)
+DEFINE_RVV_VI_BINARY_LIFTER(vxor_vi, xor, rvv_simm5_element_operand)
+DEFINE_RVV_VV_BINARY_LIFTER(vsll_vv, sll)
+DEFINE_RVV_VX_BINARY_LIFTER(vsll_vx, sll)
+DEFINE_RVV_VI_BINARY_LIFTER(vsll_vi, sll, rvv_uimm5_element_operand)
+DEFINE_RVV_VV_BINARY_LIFTER(vsrl_vv, srl)
+DEFINE_RVV_VX_BINARY_LIFTER(vsrl_vx, srl)
+DEFINE_RVV_VI_BINARY_LIFTER(vsrl_vi, srl, rvv_uimm5_element_operand)
+DEFINE_RVV_VV_BINARY_LIFTER(vsra_vv, sra)
+DEFINE_RVV_VX_BINARY_LIFTER(vsra_vx, sra)
+DEFINE_RVV_VI_BINARY_LIFTER(vsra_vi, sra, rvv_uimm5_element_operand)
+DEFINE_RVV_VV_BINARY_LIFTER(vminu_vv, minu)
+DEFINE_RVV_VX_BINARY_LIFTER(vminu_vx, minu)
+DEFINE_RVV_VV_BINARY_LIFTER(vmin_vv, min)
+DEFINE_RVV_VX_BINARY_LIFTER(vmin_vx, min)
+DEFINE_RVV_VV_BINARY_LIFTER(vmaxu_vv, maxu)
+DEFINE_RVV_VX_BINARY_LIFTER(vmaxu_vx, maxu)
+DEFINE_RVV_VV_BINARY_LIFTER(vmax_vv, max)
+DEFINE_RVV_VX_BINARY_LIFTER(vmax_vx, max)
+DEFINE_RVV_VV_BINARY_LIFTER(vmul_vv, mul)
+DEFINE_RVV_VX_BINARY_LIFTER(vmul_vx, mul)
+DEFINE_RVV_VV_BINARY_LIFTER(vmulh_vv, mulh)
+DEFINE_RVV_VX_BINARY_LIFTER(vmulh_vx, mulh)
+DEFINE_RVV_VV_BINARY_LIFTER(vmulhu_vv, mulhu)
+DEFINE_RVV_VX_BINARY_LIFTER(vmulhu_vx, mulhu)
+DEFINE_RVV_VV_BINARY_LIFTER(vmulhsu_vv, mulhsu)
+DEFINE_RVV_VX_BINARY_LIFTER(vmulhsu_vx, mulhsu)
+DEFINE_RVV_VV_BINARY_LIFTER(vdivu_vv, divu)
+DEFINE_RVV_VX_BINARY_LIFTER(vdivu_vx, divu)
+DEFINE_RVV_VV_BINARY_LIFTER(vdiv_vv, div)
+DEFINE_RVV_VX_BINARY_LIFTER(vdiv_vx, div)
+DEFINE_RVV_VV_BINARY_LIFTER(vremu_vv, remu)
+DEFINE_RVV_VX_BINARY_LIFTER(vremu_vx, remu)
+DEFINE_RVV_VV_BINARY_LIFTER(vrem_vv, rem)
+DEFINE_RVV_VX_BINARY_LIFTER(vrem_vx, rem)
+DEFINE_RVV_VV_MAC_LIFTER(vmacc_vv, RVV_MAC_VMACC)
+DEFINE_RVV_VX_MAC_LIFTER(vmacc_vx, RVV_MAC_VMACC)
+DEFINE_RVV_VV_MAC_LIFTER(vnmsac_vv, RVV_MAC_VNMSAC)
+DEFINE_RVV_VX_MAC_LIFTER(vnmsac_vx, RVV_MAC_VNMSAC)
+DEFINE_RVV_VV_MAC_LIFTER(vmadd_vv, RVV_MAC_VMADD)
+DEFINE_RVV_VX_MAC_LIFTER(vmadd_vx, RVV_MAC_VMADD)
+DEFINE_RVV_VV_MAC_LIFTER(vnmsub_vv, RVV_MAC_VNMSUB)
+DEFINE_RVV_VX_MAC_LIFTER(vnmsub_vx, RVV_MAC_VNMSUB)
+DEFINE_RVV_VV_AVERAGE_LIFTER(vaaddu_vv, false, false)
+DEFINE_RVV_VX_AVERAGE_LIFTER(vaaddu_vx, false, false)
+DEFINE_RVV_VV_AVERAGE_LIFTER(vaadd_vv, false, true)
+DEFINE_RVV_VX_AVERAGE_LIFTER(vaadd_vx, false, true)
+DEFINE_RVV_VV_AVERAGE_LIFTER(vasubu_vv, true, false)
+DEFINE_RVV_VX_AVERAGE_LIFTER(vasubu_vx, true, false)
+DEFINE_RVV_VV_AVERAGE_LIFTER(vasub_vv, true, true)
+DEFINE_RVV_VX_AVERAGE_LIFTER(vasub_vx, true, true)
+DEFINE_RVV_VV_SCALING_SHIFT_LIFTER(vssrl_vv, false)
+DEFINE_RVV_VX_SCALING_SHIFT_LIFTER(vssrl_vx, false)
+DEFINE_RVV_VI_SCALING_SHIFT_LIFTER(vssrl_vi, false)
+DEFINE_RVV_VV_SCALING_SHIFT_LIFTER(vssra_vv, true)
+DEFINE_RVV_VX_SCALING_SHIFT_LIFTER(vssra_vx, true)
+DEFINE_RVV_VI_SCALING_SHIFT_LIFTER(vssra_vi, true)
+
+DEFINE_RVV_VV_MIXED_ADD_SUB_LIFTER(vwaddu_vv, RVV_BINARY_WIDEN, false, false)
+DEFINE_RVV_VX_MIXED_ADD_SUB_LIFTER(vwaddu_vx, RVV_BINARY_WIDEN, false, false)
+DEFINE_RVV_VV_MIXED_ADD_SUB_LIFTER(vwadd_vv, RVV_BINARY_WIDEN, false, true)
+DEFINE_RVV_VX_MIXED_ADD_SUB_LIFTER(vwadd_vx, RVV_BINARY_WIDEN, false, true)
+DEFINE_RVV_VV_MIXED_ADD_SUB_LIFTER(vwsubu_vv, RVV_BINARY_WIDEN, true, false)
+DEFINE_RVV_VX_MIXED_ADD_SUB_LIFTER(vwsubu_vx, RVV_BINARY_WIDEN, true, false)
+DEFINE_RVV_VV_MIXED_ADD_SUB_LIFTER(vwsub_vv, RVV_BINARY_WIDEN, true, true)
+DEFINE_RVV_VX_MIXED_ADD_SUB_LIFTER(vwsub_vx, RVV_BINARY_WIDEN, true, true)
+DEFINE_RVV_VV_MIXED_ADD_SUB_LIFTER(vwaddu_wv, RVV_BINARY_WIDEN_WIDE_SOURCE, false, false)
+DEFINE_RVV_VX_MIXED_ADD_SUB_LIFTER(vwaddu_wx, RVV_BINARY_WIDEN_WIDE_SOURCE, false, false)
+DEFINE_RVV_VV_MIXED_ADD_SUB_LIFTER(vwadd_wv, RVV_BINARY_WIDEN_WIDE_SOURCE, false, true)
+DEFINE_RVV_VX_MIXED_ADD_SUB_LIFTER(vwadd_wx, RVV_BINARY_WIDEN_WIDE_SOURCE, false, true)
+DEFINE_RVV_VV_MIXED_ADD_SUB_LIFTER(vwsubu_wv, RVV_BINARY_WIDEN_WIDE_SOURCE, true, false)
+DEFINE_RVV_VX_MIXED_ADD_SUB_LIFTER(vwsubu_wx, RVV_BINARY_WIDEN_WIDE_SOURCE, true, false)
+DEFINE_RVV_VV_MIXED_ADD_SUB_LIFTER(vwsub_wv, RVV_BINARY_WIDEN_WIDE_SOURCE, true, true)
+DEFINE_RVV_VX_MIXED_ADD_SUB_LIFTER(vwsub_wx, RVV_BINARY_WIDEN_WIDE_SOURCE, true, true)
+DEFINE_RVV_VV_MIXED_MULTIPLY_LIFTER(vwmulu_vv, false, false)
+DEFINE_RVV_VX_MIXED_MULTIPLY_LIFTER(vwmulu_vx, false, false)
+DEFINE_RVV_VV_MIXED_MULTIPLY_LIFTER(vwmul_vv, true, true)
+DEFINE_RVV_VX_MIXED_MULTIPLY_LIFTER(vwmul_vx, true, true)
+DEFINE_RVV_VV_MIXED_MULTIPLY_LIFTER(vwmulsu_vv, true, false)
+DEFINE_RVV_VX_MIXED_MULTIPLY_LIFTER(vwmulsu_vx, true, false)
+DEFINE_RVV_VV_MIXED_MAC_LIFTER(vwmaccu_vv, false, false)
+DEFINE_RVV_VX_MIXED_MAC_LIFTER(vwmaccu_vx, false, false)
+DEFINE_RVV_VV_MIXED_MAC_LIFTER(vwmacc_vv, true, true)
+DEFINE_RVV_VX_MIXED_MAC_LIFTER(vwmacc_vx, true, true)
+DEFINE_RVV_VV_MIXED_MAC_LIFTER(vwmaccsu_vv, true, false)
+DEFINE_RVV_VX_MIXED_MAC_LIFTER(vwmaccsu_vx, false, true)
+DEFINE_RVV_VX_MIXED_MAC_LIFTER(vwmaccus_vx, true, false)
+DEFINE_RVV_VV_NARROW_SHIFT_LIFTER(vnsrl_wv, false)
+DEFINE_RVV_VX_NARROW_SHIFT_LIFTER(vnsrl_wx, false)
+DEFINE_RVV_VI_NARROW_SHIFT_LIFTER(vnsrl_wi, false)
+DEFINE_RVV_VV_NARROW_SHIFT_LIFTER(vnsra_wv, true)
+DEFINE_RVV_VX_NARROW_SHIFT_LIFTER(vnsra_wx, true)
+DEFINE_RVV_VI_NARROW_SHIFT_LIFTER(vnsra_wi, true)
 
 DEFINE_RVV_LIFTER(vzext_vf2, rvv_lift_integer_extend(analysis, insn, 2, false))
 DEFINE_RVV_LIFTER(vzext_vf4, rvv_lift_integer_extend(analysis, insn, 4, false))
@@ -658,13 +804,3 @@ DEFINE_RVV_LIFTER(vmv1r_v, rvv_lift_whole_move(analysis, insn, 1))
 DEFINE_RVV_LIFTER(vmv2r_v, rvv_lift_whole_move(analysis, insn, 2))
 DEFINE_RVV_LIFTER(vmv4r_v, rvv_lift_whole_move(analysis, insn, 4))
 DEFINE_RVV_LIFTER(vmv8r_v, rvv_lift_whole_move(analysis, insn, 8))
-
-#undef DEFINE_RVV_NARROW_SHIFT_LIFTER
-#undef DEFINE_RVV_MIXED_MAC_LIFTER
-#undef DEFINE_RVV_MIXED_MULTIPLY_LIFTER
-#undef DEFINE_RVV_MIXED_ADD_SUB_LIFTER
-#undef DEFINE_RVV_SCALING_SHIFT_LIFTER
-#undef DEFINE_RVV_AVERAGE_LIFTER
-#undef DEFINE_RVV_MAC_LIFTER
-#undef DEFINE_RVV_BINARY_LIFTER
-#undef DEFINE_RVV_LIFTER
