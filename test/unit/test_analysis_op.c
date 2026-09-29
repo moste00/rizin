@@ -105,6 +105,272 @@ bool test_rz_analysis_op_val() {
 	mu_end;
 }
 
+static bool eval_riscv_rvv_instruction_group(const ut8 instruction[4], int bits,
+	ut64 vtype, ut64 vl, ut64 vstart, ut64 mask, ut64 destination,
+	ut64 source, ut64 source_next, ut64 scalar, ut64 *result,
+	ut64 *result_next, ut64 *final_vstart) {
+	RzAnalysis *analysis = rz_analysis_new(NULL);
+	if (!analysis || !rz_analysis_use(analysis, "riscv")) {
+		rz_analysis_free(analysis);
+		return false;
+	}
+	rz_analysis_set_bits(analysis, bits);
+	RzAnalysisOp op;
+	rz_analysis_op_init(&op);
+	if (rz_analysis_op(analysis, &op, 0, instruction, 4, RZ_ANALYSIS_OP_MASK_IL) != 4 || !op.il_op) {
+		rz_analysis_op_fini(&op);
+		rz_analysis_free(analysis);
+		return false;
+	}
+	RzILVM *vm = rz_il_vm_new(0, bits, false, RZ_IL_EVENT_EXC_NONE);
+	if (!vm) {
+		rz_analysis_op_fini(&op);
+		rz_analysis_free(analysis);
+		return false;
+	}
+	char vector_name[4];
+	for (unsigned i = 0; i < 32; i++) {
+		rz_snprintf(vector_name, sizeof(vector_name), "v%u", i);
+		rz_il_vm_create_global_var(vm, vector_name, rz_il_sort_pure_bv(512));
+		rz_il_vm_set_global_var(vm, vector_name,
+			rz_il_value_new_bitv(rz_bv_new_from_ut64(512, 0)));
+	}
+	rz_il_vm_create_global_var(vm, "a2", rz_il_sort_pure_bv(bits));
+	rz_il_vm_create_global_var(vm, "vtype", rz_il_sort_pure_bv(bits));
+	rz_il_vm_create_global_var(vm, "vl", rz_il_sort_pure_bv(bits));
+	rz_il_vm_create_global_var(vm, "vstart", rz_il_sort_pure_bv(bits));
+	rz_il_vm_create_global_var(vm, "vcsr", rz_il_sort_pure_bv(bits));
+	rz_il_vm_set_global_var(vm, "v0", rz_il_value_new_bitv(rz_bv_new_from_ut64(512, mask)));
+	rz_il_vm_set_global_var(vm, "v2", rz_il_value_new_bitv(rz_bv_new_from_ut64(512, destination)));
+	rz_il_vm_set_global_var(vm, "v4", rz_il_value_new_bitv(rz_bv_new_from_ut64(512, source)));
+	rz_il_vm_set_global_var(vm, "v5", rz_il_value_new_bitv(rz_bv_new_from_ut64(512, source_next)));
+	rz_il_vm_set_global_var(vm, "a2", rz_il_value_new_bitv(rz_bv_new_from_ut64(bits, scalar)));
+	rz_il_vm_set_global_var(vm, "vtype", rz_il_value_new_bitv(rz_bv_new_from_ut64(bits, vtype)));
+	rz_il_vm_set_global_var(vm, "vl", rz_il_value_new_bitv(rz_bv_new_from_ut64(bits, vl)));
+	rz_il_vm_set_global_var(vm, "vstart", rz_il_value_new_bitv(rz_bv_new_from_ut64(bits, vstart)));
+	rz_il_vm_set_global_var(vm, "vcsr", rz_il_value_new_bitv(rz_bv_new_from_ut64(bits, 0)));
+	bool success = rz_il_vm_step(vm, op.il_op, 4);
+	RzILVal *value = rz_il_vm_get_var_value(vm, RZ_IL_VAR_KIND_GLOBAL, "v2");
+	RzILVal *next = result_next
+		? rz_il_vm_get_var_value(vm, RZ_IL_VAR_KIND_GLOBAL, "v3")
+		: NULL;
+	RzILVal *start = rz_il_vm_get_var_value(vm, RZ_IL_VAR_KIND_GLOBAL, "vstart");
+	if (success && value && start && (!result_next || next)) {
+		*result = rz_bv_to_ut64(value->data.bv);
+		if (result_next) {
+			*result_next = rz_bv_to_ut64(next->data.bv);
+		}
+		*final_vstart = rz_bv_to_ut64(start->data.bv);
+	} else {
+		success = false;
+	}
+	rz_il_vm_free(vm);
+	rz_analysis_op_fini(&op);
+	rz_analysis_free(analysis);
+	return success;
+}
+
+static bool eval_riscv_rvv_instruction(const ut8 instruction[4], int bits,
+	ut64 vtype, ut64 vl, ut64 vstart, ut64 mask, ut64 destination,
+	ut64 source, ut64 scalar, ut64 *result, ut64 *final_vstart) {
+	return eval_riscv_rvv_instruction_group(instruction, bits, vtype, vl,
+		vstart, mask, destination, source, 0, scalar, result, NULL, final_vstart);
+}
+
+bool test_riscv_rvv_config_semantics() {
+	static const ut8 vsetivli_e64_m1_tama[] = { 0xd7, 0xf2, 0x83, 0xcd };
+	static const int widths[] = { 32, 64 };
+
+	for (size_t i = 0; i < RZ_ARRAY_SIZE(widths); i++) {
+		int bits = widths[i];
+		RzAnalysis *analysis = rz_analysis_new(NULL);
+		mu_assert_notnull(analysis, "create analysis");
+		mu_assert_true(rz_analysis_use(analysis, "riscv"), "select RISC-V analysis plugin");
+		rz_analysis_set_bits(analysis, bits);
+
+		RzAnalysisOp op;
+		rz_analysis_op_init(&op);
+		mu_assert_eq(rz_analysis_op(analysis, &op, 0, vsetivli_e64_m1_tama,
+			4, RZ_ANALYSIS_OP_MASK_IL), 4, "vsetivli instruction size");
+		mu_assert_notnull(op.il_op, "vsetivli has RzIL");
+
+		RzILVM *vm = rz_il_vm_new(0, bits, false, RZ_IL_EVENT_EXC_NONE);
+		mu_assert_notnull(vm, "create RzIL VM");
+		rz_il_vm_create_global_var(vm, "t0", rz_il_sort_pure_bv(bits));
+		rz_il_vm_create_global_var(vm, "vl", rz_il_sort_pure_bv(bits));
+		rz_il_vm_create_global_var(vm, "vtype", rz_il_sort_pure_bv(bits));
+		rz_il_vm_create_global_var(vm, "vstart", rz_il_sort_pure_bv(bits));
+		rz_il_vm_set_global_var(vm, "t0", rz_il_value_new_bitv(rz_bv_new_from_ut64(bits, 0)));
+		rz_il_vm_set_global_var(vm, "vl", rz_il_value_new_bitv(rz_bv_new_from_ut64(bits, 0)));
+		rz_il_vm_set_global_var(vm, "vtype", rz_il_value_new_bitv(rz_bv_new_from_ut64(bits, 0)));
+		rz_il_vm_set_global_var(vm, "vstart", rz_il_value_new_bitv(rz_bv_new_from_ut64(bits, 3)));
+		mu_assert_true(rz_il_vm_step(vm, op.il_op, 4), "execute vsetivli");
+
+		RzILVal *t0 = rz_il_vm_get_var_value(vm, RZ_IL_VAR_KIND_GLOBAL, "t0");
+		RzILVal *vl = rz_il_vm_get_var_value(vm, RZ_IL_VAR_KIND_GLOBAL, "vl");
+		RzILVal *vtype = rz_il_vm_get_var_value(vm, RZ_IL_VAR_KIND_GLOBAL, "vtype");
+		RzILVal *vstart = rz_il_vm_get_var_value(vm, RZ_IL_VAR_KIND_GLOBAL, "vstart");
+		mu_assert_notnull(t0, "read t0");
+		mu_assert_notnull(vl, "read vl");
+		mu_assert_notnull(vtype, "read vtype");
+		mu_assert_notnull(vstart, "read vstart");
+		mu_assert_eq(rz_bv_to_ut64(t0->data.bv), 7, "vsetivli returns AVL when it is below VLMAX");
+		mu_assert_eq(rz_bv_to_ut64(vl->data.bv), 7, "vsetivli sets vl from the correct VLMAX");
+		mu_assert_eq(rz_bv_to_ut64(vtype->data.bv), 0xd8, "vsetivli preserves vta and vma in vtype");
+		mu_assert_eq(rz_bv_to_ut64(vstart->data.bv), 0, "vsetivli resets vstart");
+
+		rz_il_vm_free(vm);
+		rz_analysis_op_fini(&op);
+		rz_analysis_free(analysis);
+	}
+	mu_end;
+}
+
+bool test_riscv_rvv_scalar_semantics() {
+	ut64 result = 0;
+	ut64 result_next = 0;
+	ut64 vstart = 0;
+	static const ut8 vadd_vx_a2[] = { 0x57, 0x41, 0x46, 0x02 };
+	static const ut8 vadd_vi_neg16[] = { 0x57, 0x31, 0x48, 0x02 };
+	static const ut8 vadd_vi_neg1[] = { 0x57, 0xb1, 0x4f, 0x02 };
+	static const ut8 vadd_vi_zero[] = { 0x57, 0x31, 0x40, 0x02 };
+	static const ut8 vadd_vi_15[] = { 0x57, 0xb1, 0x47, 0x02 };
+	static const ut8 vsll_vi_0[] = { 0x57, 0x31, 0x40, 0x96 };
+	static const ut8 vsll_vi_7[] = { 0x57, 0xb1, 0x43, 0x96 };
+	static const ut8 vsll_vi_8[] = { 0x57, 0x31, 0x44, 0x96 };
+	static const ut8 vsll_vi_9[] = { 0x57, 0xb1, 0x44, 0x96 };
+	static const ut8 vadd_vx_zero[] = { 0x57, 0x41, 0x40, 0x02 };
+	static const ut8 vminu_vx_a2[] = { 0x57, 0x41, 0x46, 0x12 };
+	static const ut8 vmin_vx_a2[] = { 0x57, 0x41, 0x46, 0x16 };
+	static const ut8 vrsub_vx_a2[] = { 0x57, 0x41, 0x46, 0x0e };
+	static const ut8 vmadd_vx_a2[] = { 0x57, 0x61, 0x46, 0xa6 };
+	static const ut8 vwaddu_vx_a2[] = { 0x57, 0x61, 0x46, 0xc2 };
+	static const ut8 vwmaccsu_vx_a2[] = { 0x57, 0x61, 0x46, 0xfe };
+	static const ut8 vwmaccus_vx_a2[] = { 0x57, 0x61, 0x46, 0xfa };
+	static const ut8 vnsrl_wi_1[] = { 0x57, 0xb1, 0x40, 0xb2 };
+	static const ut8 vadd_vx_a2_masked[] = { 0x57, 0x41, 0x46, 0x00 };
+
+	/* RV32 scalar -2 must sign-extend into an e64 element. */
+	mu_assert_true(eval_riscv_rvv_instruction(vadd_vx_a2, 32, 3 << 3, 1, 0,
+			       0, 0, 5, UINT32_MAX - 1, &result, &vstart),
+		"evaluate RV32 e64 vadd.vx");
+	mu_assert_eq(result, 3, "RV32 x operand sign extension to e64");
+	mu_assert_eq(vstart, 0, "successful scalar operation clears vstart");
+
+	/* RV64 scalar bits above e8 must not participate in the operation. */
+	mu_assert_true(eval_riscv_rvv_instruction(vadd_vx_a2, 64, 0, 4, 0,
+			       0, 0, 0x04030201, 0x1ff, &result, &vstart),
+		"evaluate RV64 e8 vadd.vx");
+	mu_assert_eq(result, 0x03020100, "RV64 x operand truncation to e8");
+
+	mu_assert_true(eval_riscv_rvv_instruction(vadd_vx_a2, 64, 1 << 3, 1, 0,
+			       0, 0, 2, 0x10001, &result, &vstart),
+		"evaluate RV64 e16 vadd.vx");
+	mu_assert_eq(result, 3, "RV64 x operand truncation to e16");
+	mu_assert_true(eval_riscv_rvv_instruction(vadd_vx_a2, 64, 2 << 3, 1, 0,
+			       0, 0, 2, 0x100000001, &result, &vstart),
+		"evaluate RV64 e32 vadd.vx");
+	mu_assert_eq(result, 3, "RV64 x operand truncation to e32");
+
+	static const struct {
+		const ut8 *instruction;
+		ut64 expected;
+	} signed_immediates[] = {
+		{ vadd_vi_neg16, 0xf1 },
+		{ vadd_vi_neg1, 0 },
+		{ vadd_vi_zero, 1 },
+		{ vadd_vi_15, 0x10 },
+	};
+	for (size_t i = 0; i < RZ_ARRAY_SIZE(signed_immediates); i++) {
+		mu_assert_true(eval_riscv_rvv_instruction(signed_immediates[i].instruction,
+				       64, 0, 1, 0, 0, 0, 1, 0, &result, &vstart),
+			"evaluate signed simm5 boundary");
+		mu_assert_eq(result, signed_immediates[i].expected, "signed simm5 boundary result");
+	}
+
+	static const struct {
+		const ut8 *instruction;
+		ut64 expected;
+	} shift_immediates[] = {
+		{ vsll_vi_0, 1 },
+		{ vsll_vi_7, 0x80 },
+		{ vsll_vi_8, 1 },
+		{ vsll_vi_9, 2 },
+	};
+	for (size_t i = 0; i < RZ_ARRAY_SIZE(shift_immediates); i++) {
+		mu_assert_true(eval_riscv_rvv_instruction(shift_immediates[i].instruction,
+				       64, 0, 1, 0, 0, 0, 1, 0, &result, &vstart),
+			"evaluate unsigned shift immediate");
+		mu_assert_eq(result, shift_immediates[i].expected, "shift count is masked by SEW");
+	}
+
+	mu_assert_true(eval_riscv_rvv_instruction(vadd_vx_zero, 64, 0, 1, 0,
+			       0, 0, 0x42, UT64_MAX, &result, &vstart),
+		"evaluate x0 scalar source");
+	mu_assert_eq(result, 0x42, "x0 supplies zero");
+
+	mu_assert_true(eval_riscv_rvv_instruction(vminu_vx_a2, 64, 0, 1, 0,
+			       0, 0, 0xff, 0x100, &result, &vstart),
+		"evaluate unsigned operation with truncated scalar");
+	mu_assert_eq(result, 0, "unsigned comparison cannot see bits above EEW");
+
+	mu_assert_true(eval_riscv_rvv_instruction(vmin_vx_a2, 32, 3 << 3, 1, 0,
+			       0, 0, 1, UINT32_MAX - 1, &result, &vstart),
+		"evaluate signed RV32 e64 operation");
+	mu_assert_eq(result, UT64_MAX - 1, "signed comparison sees sign-extended x operand");
+
+	mu_assert_true(eval_riscv_rvv_instruction(vrsub_vx_a2, 64, 0, 1, 0,
+			       0, 0, 3, 10, &result, &vstart),
+		"evaluate reverse subtraction");
+	mu_assert_eq(result, 7, "vrsub operand ordering");
+
+	/* vmadd.vx vd, rs1, vs2 computes (rs1 * old-vd) + vs2. */
+	mu_assert_true(eval_riscv_rvv_instruction(vmadd_vx_a2, 64, 0, 1, 0,
+			       0, 4, 3, 2, &result, &vstart),
+		"evaluate MAC scalar operand ordering");
+	mu_assert_eq(result, 11, "vmadd scalar/vector/destination ordering");
+
+	mu_assert_true(eval_riscv_rvv_instruction(vwaddu_vx_a2, 64, 0, 1, 0,
+			       0, 0, 0xff, 1, &result, &vstart),
+		"evaluate widening vector-scalar add");
+	mu_assert_eq(result, 0x100, "widening scalar result");
+
+	mu_assert_true(eval_riscv_rvv_instruction(vwmaccsu_vx_a2, 64, 0, 1, 0,
+			       0, 10, 3, 0xfe, &result, &vstart),
+		"evaluate signed-scalar widening MAC");
+	mu_assert_eq(result, 4, "vwmaccsu scalar/vector signedness and ordering");
+	mu_assert_true(eval_riscv_rvv_instruction(vwmaccus_vx_a2, 64, 0, 1, 0,
+			       0, 10, 0xfd, 4, &result, &vstart),
+		"evaluate unsigned-scalar widening MAC");
+	mu_assert_eq(result, 0xfffe, "vwmaccus scalar/vector signedness and ordering");
+
+	mu_assert_true(eval_riscv_rvv_instruction(vnsrl_wi_1, 64, 0, 1, 0,
+			       0, 0, 0x100, 0, &result, &vstart),
+		"evaluate narrowing immediate shift");
+	mu_assert_eq(result, 0x80, "narrowing immediate uses the wide vector source");
+
+	/* Start at lane 1 and update only mask-enabled lane 2. */
+	mu_assert_true(eval_riscv_rvv_instruction(vadd_vx_a2_masked, 64, 0, 4, 1,
+			       1 << 2, 0x44332211, 0x04030201, 1, &result, &vstart),
+		"evaluate masked vstart");
+	mu_assert_eq(result, 0x44042211, "masking and nonzero vstart");
+	mu_assert_eq(vstart, 0, "masked scalar operation clears vstart");
+
+	/* LMUL=2 crosses from source v4 to v5 and destination v2 to v3 at lane 64. */
+	mu_assert_true(eval_riscv_rvv_instruction_group(vadd_vx_a2, 64, 1, 65, 64,
+			       0, 0, 0, 5, 1, &result, &result_next, &vstart),
+		"evaluate LMUL register transition");
+	mu_assert_eq(result_next, 6, "scalar remains invariant across physical registers");
+	mu_assert_eq(vstart, 0, "LMUL transition clears vstart");
+
+	mu_assert_true(eval_riscv_rvv_instruction(vadd_vx_a2, 64, 0, 0, 3,
+			       0, 0x8877665544332211, 0, 1, &result, &vstart),
+		"evaluate vl=0");
+	mu_assert_eq(result, 0x8877665544332211, "vl=0 leaves destination unchanged");
+	mu_assert_eq(vstart, 0, "vl=0 clears vstart");
+	mu_end;
+}
+
 bool test_riscv_rvv_il_presence() {
 	static const ut8 instructions[][4] = {
 		{ 0x57, 0x01, 0x43, 0x02 }, // vadd.vv v2, v4, v6
@@ -137,6 +403,66 @@ bool test_riscv_rvv_il_presence() {
 		{ 0x57, 0x21, 0x62, 0xfe }, // vwmaccsu.vv v2, v4, v6
 		{ 0x57, 0x01, 0x43, 0xb2 }, // vnsrl.wv v2, v4, v6
 		{ 0x57, 0x01, 0x43, 0xb6 }, // vnsra.wv v2, v4, v6
+		{ 0x57, 0x41, 0x46, 0x02 }, // vadd.vx v2, v4, a2
+		{ 0x57, 0x41, 0x46, 0x0a }, // vsub.vx v2, v4, a2
+		{ 0x57, 0x41, 0x46, 0x0e }, // vrsub.vx v2, v4, a2
+		{ 0x57, 0x41, 0x46, 0x26 }, // vand.vx v2, v4, a2
+		{ 0x57, 0x41, 0x46, 0x2a }, // vor.vx v2, v4, a2
+		{ 0x57, 0x41, 0x46, 0x2e }, // vxor.vx v2, v4, a2
+		{ 0x57, 0x41, 0x46, 0x96 }, // vsll.vx v2, v4, a2
+		{ 0x57, 0x41, 0x46, 0xa2 }, // vsrl.vx v2, v4, a2
+		{ 0x57, 0x41, 0x46, 0xa6 }, // vsra.vx v2, v4, a2
+		{ 0x57, 0x41, 0x46, 0x12 }, // vminu.vx v2, v4, a2
+		{ 0x57, 0x41, 0x46, 0x16 }, // vmin.vx v2, v4, a2
+		{ 0x57, 0x41, 0x46, 0x1a }, // vmaxu.vx v2, v4, a2
+		{ 0x57, 0x41, 0x46, 0x1e }, // vmax.vx v2, v4, a2
+		{ 0x57, 0x61, 0x46, 0x96 }, // vmul.vx v2, v4, a2
+		{ 0x57, 0x61, 0x46, 0x9e }, // vmulh.vx v2, v4, a2
+		{ 0x57, 0x61, 0x46, 0x92 }, // vmulhu.vx v2, v4, a2
+		{ 0x57, 0x61, 0x46, 0x9a }, // vmulhsu.vx v2, v4, a2
+		{ 0x57, 0x61, 0x46, 0x82 }, // vdivu.vx v2, v4, a2
+		{ 0x57, 0x61, 0x46, 0x86 }, // vdiv.vx v2, v4, a2
+		{ 0x57, 0x61, 0x46, 0x8a }, // vremu.vx v2, v4, a2
+		{ 0x57, 0x61, 0x46, 0x8e }, // vrem.vx v2, v4, a2
+		{ 0x57, 0x61, 0x46, 0x22 }, // vaaddu.vx v2, v4, a2
+		{ 0x57, 0x61, 0x46, 0x26 }, // vaadd.vx v2, v4, a2
+		{ 0x57, 0x61, 0x46, 0x2a }, // vasubu.vx v2, v4, a2
+		{ 0x57, 0x61, 0x46, 0x2e }, // vasub.vx v2, v4, a2
+		{ 0x57, 0x41, 0x46, 0xaa }, // vssrl.vx v2, v4, a2
+		{ 0x57, 0x41, 0x46, 0xae }, // vssra.vx v2, v4, a2
+		{ 0x57, 0x31, 0x48, 0x02 }, // vadd.vi v2, v4, -16
+		{ 0x57, 0x31, 0x48, 0x0e }, // vrsub.vi v2, v4, -16
+		{ 0x57, 0x31, 0x48, 0x26 }, // vand.vi v2, v4, -16
+		{ 0x57, 0x31, 0x48, 0x2a }, // vor.vi v2, v4, -16
+		{ 0x57, 0x31, 0x48, 0x2e }, // vxor.vi v2, v4, -16
+		{ 0x57, 0xb1, 0x47, 0x96 }, // vsll.vi v2, v4, 15
+		{ 0x57, 0xb1, 0x47, 0xa2 }, // vsrl.vi v2, v4, 15
+		{ 0x57, 0xb1, 0x47, 0xa6 }, // vsra.vi v2, v4, 15
+		{ 0x57, 0xb1, 0x47, 0xaa }, // vssrl.vi v2, v4, 15
+		{ 0x57, 0xb1, 0x47, 0xae }, // vssra.vi v2, v4, 15
+		{ 0x57, 0x61, 0x46, 0xb6 }, // vmacc.vx v2, a2, v4
+		{ 0x57, 0x61, 0x46, 0xbe }, // vnmsac.vx v2, a2, v4
+		{ 0x57, 0x61, 0x46, 0xa6 }, // vmadd.vx v2, a2, v4
+		{ 0x57, 0x61, 0x46, 0xae }, // vnmsub.vx v2, a2, v4
+		{ 0x57, 0x61, 0x46, 0xc2 }, // vwaddu.vx v2, v4, a2
+		{ 0x57, 0x61, 0x46, 0xd2 }, // vwaddu.wx v2, v4, a2
+		{ 0x57, 0x61, 0x46, 0xc6 }, // vwadd.vx v2, v4, a2
+		{ 0x57, 0x61, 0x46, 0xd6 }, // vwadd.wx v2, v4, a2
+		{ 0x57, 0x61, 0x46, 0xca }, // vwsubu.vx v2, v4, a2
+		{ 0x57, 0x61, 0x46, 0xda }, // vwsubu.wx v2, v4, a2
+		{ 0x57, 0x61, 0x46, 0xce }, // vwsub.vx v2, v4, a2
+		{ 0x57, 0x61, 0x46, 0xde }, // vwsub.wx v2, v4, a2
+		{ 0x57, 0x61, 0x46, 0xe2 }, // vwmulu.vx v2, v4, a2
+		{ 0x57, 0x61, 0x46, 0xee }, // vwmul.vx v2, v4, a2
+		{ 0x57, 0x61, 0x46, 0xea }, // vwmulsu.vx v2, v4, a2
+		{ 0x57, 0x61, 0x46, 0xf2 }, // vwmaccu.vx v2, a2, v4
+		{ 0x57, 0x61, 0x46, 0xf6 }, // vwmacc.vx v2, a2, v4
+		{ 0x57, 0x61, 0x46, 0xfe }, // vwmaccsu.vx v2, a2, v4
+		{ 0x57, 0x61, 0x46, 0xfa }, // vwmaccus.vx v2, a2, v4
+		{ 0x57, 0x41, 0x46, 0xb2 }, // vnsrl.wx v2, v4, a2
+		{ 0x57, 0xb1, 0x47, 0xb2 }, // vnsrl.wi v2, v4, 15
+		{ 0x57, 0x41, 0x46, 0xb6 }, // vnsra.wx v2, v4, a2
+		{ 0x57, 0xb1, 0x47, 0xb6 }, // vnsra.wi v2, v4, 15
 		{ 0x57, 0xf5, 0x05, 0x0d }, // vsetvli a0, a1, e32, m1, ta, ma
 	};
 	RzAnalysis *analysis = rz_analysis_new(NULL);
@@ -333,6 +659,8 @@ bool test_rz_core_il_print_rzil() {
 int all_tests() {
 	mu_run_test(test_rz_analysis_op_val);
 	mu_run_test(test_riscv_rvv_il_presence);
+	mu_run_test(test_riscv_rvv_config_semantics);
+	mu_run_test(test_riscv_rvv_scalar_semantics);
 	mu_run_test(test_rz_core_analysis_bytes);
 	mu_run_test(test_rz_core_print_disasm);
 	mu_run_test(test_rz_core_print_disasm_resolve_aav_symbols);
