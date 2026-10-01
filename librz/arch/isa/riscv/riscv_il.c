@@ -12,7 +12,7 @@
 #include "riscv_il_compressed.h"
 #include "riscv_il_fd_compressed.h"
 #include "riscv_il_priv.h"
-#include "riscv_il_v.h"
+#include "il_v/riscv_il_v.h"
 
 static void label_ecall(RzILVM *vm, RzILOpEffect *op) {
 	// stub: ecall is handled at the analysis layer
@@ -356,6 +356,11 @@ static const RiscvInstructionLifter riscv_lifters[] = {
 	USE_LIFTER(vasub_vv, VASUB_VV),
 	USE_LIFTER(vssrl_vv, VSSRL_VV),
 	USE_LIFTER(vssra_vv, VSSRA_VV),
+	USE_LIFTER(vsaddu_vv, VSADDU_VV),
+	USE_LIFTER(vsadd_vv, VSADD_VV),
+	USE_LIFTER(vssubu_vv, VSSUBU_VV),
+	USE_LIFTER(vssub_vv, VSSUB_VV),
+	USE_LIFTER(vsmul_vv, VSMUL_VV),
 	// widening and narrowing integer vector-to-vector operations
 	USE_LIFTER(vwaddu_vv, VWADDU_VV),
 	USE_LIFTER(vwadd_vv, VWADD_VV),
@@ -415,6 +420,13 @@ static const RiscvInstructionLifter riscv_lifters[] = {
 	USE_LIFTER(vssrl_vi, VSSRL_VI),
 	USE_LIFTER(vssra_vx, VSSRA_VX),
 	USE_LIFTER(vssra_vi, VSSRA_VI),
+	USE_LIFTER(vsaddu_vx, VSADDU_VX),
+	USE_LIFTER(vsaddu_vi, VSADDU_VI),
+	USE_LIFTER(vsadd_vx, VSADD_VX),
+	USE_LIFTER(vsadd_vi, VSADD_VI),
+	USE_LIFTER(vssubu_vx, VSSUBU_VX),
+	USE_LIFTER(vssub_vx, VSSUB_VX),
+	USE_LIFTER(vsmul_vx, VSMUL_VX),
 	USE_LIFTER(vwaddu_vx, VWADDU_VX),
 	USE_LIFTER(vwadd_vx, VWADD_VX),
 	USE_LIFTER(vwsubu_vx, VWSUBU_VX),
@@ -447,6 +459,8 @@ static const RiscvInstructionLifter riscv_lifters[] = {
 	USE_LIFTER(vsetvl, VSETVL),
 	// moves
 	USE_LIFTER(vmv_v_v, VMV_V_V),
+	USE_LIFTER(vmv_v_x, VMV_V_X),
+	USE_LIFTER(vmv_v_i, VMV_V_I),
 	USE_LIFTER(vmv1r_v, VMV1R_V),
 	USE_LIFTER(vmv2r_v, VMV2R_V),
 	USE_LIFTER(vmv4r_v, VMV4R_V),

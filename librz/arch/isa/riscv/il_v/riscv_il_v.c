@@ -8,27 +8,12 @@
 
 #include "analysis_private.h"
 #include "capstone.h"
-#include "riscv_il_base.h"
+#include "../riscv_il_base.h"
 
 #include <rz_il/rz_il_opbuilder_begin.h>
 
-static const char *const RVV_BIT_OFFSET = "_rvv_bit_offset";
-static const char *const RVV_CHUNK = "_rvv_chunk";
-static const char *const RVV_CHUNK_BEGIN = "_rvv_chunk_begin";
-static const char *const RVV_CHUNK_END = "_rvv_chunk_end";
-static const char *const RVV_DST = "_rvv_dst";
 static const char *const RVV_EFFECT_END_BIT = "_rvv_effect_end_bit";
-static const char *const RVV_ELEMENTS = "_rvv_elements";
-static const char *const RVV_EVL = "_rvv_evl";
-static const char *const RVV_I = "_rvv_i";
-static const char *const RVV_LOCAL_LANE = "_rvv_local_lane";
 static const char *const RVV_RANGE_MASK = "_rvv_range_mask";
-static const char *const RVV_SEW = "_rvv_sew";
-static const char *const RVV_VS2 = "_rvv_vs2";
-
-static RzILOpBitVector *rvv_chunk_offset(void) {
-	return VARL(RVV_BIT_OFFSET);
-}
 
 static RzILOpBitVector *rvv_binary_width(void) {
 	return CAST(RVV_VLEN, IL_FALSE, VARL(RVV_EEW));
@@ -150,6 +135,96 @@ static RzILOpBitVector *rvv_binary_scaling_shift(RzAnalysis *analysis,
 	return rvv_round_shift(value, distance, arithmetic, RVV_VLEN, analysis->bits);
 }
 
+typedef enum {
+	RVV_SAT_ADDU,
+	RVV_SAT_ADD,
+	RVV_SAT_SUBU,
+	RVV_SAT_SUB,
+	RVV_SAT_MUL,
+} RvvSaturatingOperation;
+
+typedef struct {
+	RzILOpBitVector *value;
+	RzILOpEffect *set_vxsat;
+} RvvSaturatingResult;
+
+static RzILOpBool *rvv_binary_saturation_condition(RvvSaturatingOperation operation,
+	RzILOpBitVector *source1, RzILOpBitVector *source2, RzILOpBitVector *width) {
+	if (operation == RVV_SAT_ADDU) {
+		RzILOpBitVector *maximum = rvv_mask_to_width(
+			LOGNOT(rz_riscv_rvv_element_const(0)), width);
+		return UGT(ADD(source1, source2), maximum);
+	}
+	if (operation == RVV_SAT_SUBU) {
+		rz_il_op_pure_free(width);
+		return ULT(source1, source2);
+	}
+	if (operation == RVV_SAT_MUL) {
+		RzILOpBitVector *minimum = SHIFTL0(rz_riscv_rvv_element_const(1),
+			SUB(width, rz_riscv_rvv_element_const(1)));
+		return AND(EQ(source1, DUP(minimum)), EQ(source2, minimum));
+	}
+	RzILOpBitVector *signed_source1 = rz_riscv_rvv_element_sign_extend(source1, DUP(width));
+	RzILOpBitVector *signed_source2 = rz_riscv_rvv_element_sign_extend(source2, DUP(width));
+	RzILOpBitVector *raw = operation == RVV_SAT_SUB
+		? SUB(signed_source1, signed_source2)
+		: ADD(signed_source1, signed_source2);
+	RzILOpBitVector *truncated = rvv_mask_to_width(DUP(raw), DUP(width));
+	return NE(raw, rz_riscv_rvv_element_sign_extend(truncated, width));
+}
+
+static RzILOpBitVector *rvv_binary_saturating_value(RzAnalysis *analysis,
+	RvvSaturatingOperation operation, RzILOpBitVector *source1,
+	RzILOpBitVector *source2, RzILOpBitVector *width) {
+	if (operation == RVV_SAT_ADDU) {
+		RzILOpBitVector *maximum = rvv_mask_to_width(
+			LOGNOT(rz_riscv_rvv_element_const(0)), width);
+		RzILOpBitVector *sum = ADD(source1, source2);
+		return ITE(UGT(DUP(sum), DUP(maximum)), maximum, sum);
+	}
+	if (operation == RVV_SAT_SUBU) {
+		rz_il_op_pure_free(width);
+		return ITE(ULT(DUP(source1), DUP(source2)),
+			rz_riscv_rvv_element_const(0), SUB(source1, source2));
+	}
+	if (operation == RVV_SAT_MUL) {
+		RzILOpBitVector *minimum = SHIFTL0(rz_riscv_rvv_element_const(1),
+			SUB(DUP(width), rz_riscv_rvv_element_const(1)));
+		RzILOpBitVector *maximum = SUB(DUP(minimum), rz_riscv_rvv_element_const(1));
+		RzILOpBitVector *signed_source1 = rz_riscv_rvv_element_sign_extend(DUP(source1), DUP(width));
+		RzILOpBitVector *signed_source2 = rz_riscv_rvv_element_sign_extend(DUP(source2), DUP(width));
+		RzILOpBitVector *rounded = rvv_round_shift(MUL(signed_source1, signed_source2),
+			SUB(width, rz_riscv_rvv_element_const(1)), true, RVV_VLEN, analysis->bits);
+		return ITE(AND(EQ(source1, DUP(minimum)), EQ(source2, minimum)), maximum, rounded);
+	}
+	RzILOpBitVector *signed_source1 = rz_riscv_rvv_element_sign_extend(source1, DUP(width));
+	RzILOpBitVector *signed_source2 = rz_riscv_rvv_element_sign_extend(source2, DUP(width));
+	RzILOpBitVector *raw = operation == RVV_SAT_SUB
+		? SUB(DUP(signed_source1), signed_source2)
+		: ADD(DUP(signed_source1), signed_source2);
+	RzILOpBitVector *truncated = rvv_mask_to_width(DUP(raw), DUP(width));
+	RzILOpBool *representable = EQ(raw,
+		rz_riscv_rvv_element_sign_extend(DUP(truncated), DUP(width)));
+	RzILOpBitVector *minimum = SHIFTL0(rz_riscv_rvv_element_const(1),
+		SUB(width, rz_riscv_rvv_element_const(1)));
+	RzILOpBitVector *maximum = SUB(DUP(minimum), rz_riscv_rvv_element_const(1));
+	return ITE(representable, truncated,
+		ITE(SLT(signed_source1, rz_riscv_rvv_element_const(0)), minimum, maximum));
+}
+
+static RvvSaturatingResult rvv_binary_saturating(RzAnalysis *analysis,
+	RvvSaturatingOperation operation, RzILOpBitVector *source1,
+	RzILOpBitVector *source2, RzILOpBitVector *width) {
+	RzILOpBool *saturated = rvv_binary_saturation_condition(operation,
+		DUP(source1), DUP(source2), DUP(width));
+	RvvSaturatingResult result = {
+		.value = rvv_binary_saturating_value(analysis, operation, source1, source2, width),
+		.set_vxsat = BRANCH(saturated,
+			SETG("vcsr", LOGOR(VARG("vcsr"), UN(analysis->bits, 1))), NOP()),
+	};
+	return result;
+}
+
 typedef struct {
 	RvvOperandsEEWRelativeSize relative_size;
 	RvvOperandRole small_eew_operands[2];
@@ -256,6 +331,42 @@ static RzILOpEffect *rvv_lift_vi_elementwise_eew_equals_sew(RzAnalysis *analysis
 		rvv_vreg_index(ri->operands[0].reg),
 		rvv_vreg_index(ri->operands[1].reg), -1,
 		rvv_has_mask_operand(ri, 3), result, effect);
+}
+
+static RzILOpEffect *rvv_lift_elementwise_splat(RzAnalysis *analysis, cs_insn *insn,
+	RzILOpBitVector *value) {
+	cs_riscv *ri = &insn->detail->riscv;
+	return rvv_lift_elementwise_eew_equals_sew(analysis,
+		rvv_vreg_index(ri->operands[0].reg), -1, -1, false, value, NULL);
+}
+
+static RzILOpEffect *rvv_lift_vv_saturating(RzAnalysis *analysis, cs_insn *insn,
+	RvvSaturatingOperation operation) {
+	RvvSaturatingResult result = rvv_binary_saturating(analysis, operation,
+		rvv_binary_operand(RVV_SRC1_PHYREG), rvv_binary_operand(RVV_SRC2_PHYREG),
+		rvv_binary_width());
+	return rvv_lift_vv_elementwise_eew_equals_sew(analysis, insn,
+		result.value, result.set_vxsat);
+}
+
+static RzILOpEffect *rvv_lift_vx_saturating(RzAnalysis *analysis, cs_insn *insn,
+	RvvSaturatingOperation operation) {
+	RvvSaturatingResult result = rvv_binary_saturating(analysis, operation,
+		rvv_binary_operand(RVV_SRC1_PHYREG),
+		rvv_x_element_operand(analysis, insn, 2, rvv_binary_width()),
+		rvv_binary_width());
+	return rvv_lift_vx_elementwise_eew_equals_sew(analysis, insn, 1,
+		result.value, result.set_vxsat);
+}
+
+static RzILOpEffect *rvv_lift_vi_saturating(RzAnalysis *analysis, cs_insn *insn,
+	RvvSaturatingOperation operation) {
+	RvvSaturatingResult result = rvv_binary_saturating(analysis, operation,
+		rvv_binary_operand(RVV_SRC1_PHYREG),
+		rvv_simm5_element_operand(insn, 2, rvv_binary_width()),
+		rvv_binary_width());
+	return rvv_lift_vi_elementwise_eew_equals_sew(analysis, insn,
+		result.value, result.set_vxsat);
 }
 
 typedef enum {
@@ -406,50 +517,6 @@ static RzILOpEffect *rvv_lift_vi_mixed_width_binary(RzAnalysis *analysis, cs_ins
 		rvv_has_mask_operand(ri, 3), width_layout, value);
 }
 
-static RzILOpEffect *rvv_lift_integer_extend(RzAnalysis *analysis, cs_insn *insn, unsigned factor, bool sign_extend) {
-	cs_riscv *ri = &insn->detail->riscv;
-
-	bool masked = rvv_has_mask_operand(ri, 2);
-
-	int vd = rvv_vreg_index(ri->operands[0].reg);
-	int vs2 = rvv_vreg_index(ri->operands[1].reg);
-
-	int shift = factor == 2 ? 1 : factor == 4 ? 2
-						  : 3;
-
-	RvvOperandLayout layout = {
-		.xlen = analysis->bits,
-		.destination_base = vd,
-		.source1_base = vs2,
-		.source1_eew_shift = -shift,
-		.source2_base = -1,
-		.masked = masked,
-	};
-	RzILOpBool *legal = rvv_layout_legal(&layout);
-	RzILOpBitVector *src_width = CAST(RVV_VLEN, IL_FALSE, VARL(RVV_SMALL_EEW));
-	RzILOpBitVector *source_element = rz_riscv_rvv_extract_element(RVV_SRC1_PHYREG,
-		VARL(RVV_SMALL_EEW_BIT_OFFSET), sign_extend ? DUP(src_width) : src_width);
-	RzILOpBitVector *result = sign_extend
-		? rz_riscv_rvv_element_sign_extend(source_element, src_width)
-		: source_element;
-	RzILOpEffect *update = SETL(RVV_DST_PHYREG,
-		rz_riscv_rvv_deposit_element(RVV_DST_PHYREG, result, VARL(RVV_LARGE_EEW_BIT_OFFSET),
-			CAST(RVV_VLEN, IL_FALSE, VARL(RVV_LARGE_EEW))));
-	RvvOperandsEEWInfo eew_info = {
-		.relative_size = OPERANDS_EEW_SMALL_AND_LARGE,
-		.small_and_large = {
-			.small_eew_operands = { RVV_OPERAND_SRC1, RVV_OPERAND_NONE },
-			.large_eew_operands = { RVV_OPERAND_DST, RVV_OPERAND_NONE },
-			.small_eew = rvv_eew_for_shift(analysis->bits, -shift),
-			.large_eew = rvv_eew_for_shift(analysis->bits, 0),
-		},
-	};
-	return BRANCH(legal,
-		foreach_vec_element_lanewise(analysis, vd, vs2, -1, eew_info,
-			RVV_LANEWISE_EFFECT_ONE_ELEMENT, masked, update),
-		NOP());
-}
-
 static RzILOpEffect *rvv_lift_vector_move(RzAnalysis *analysis, cs_insn *insn) {
 	cs_riscv *ri = &insn->detail->riscv;
 
@@ -463,6 +530,7 @@ static RzILOpEffect *rvv_lift_vector_move(RzAnalysis *analysis, cs_insn *insn) {
 		.source2_base = -1,
 	};
 	RzILOpBool *legal = rvv_layout_legal(&layout);
+	// self-move optimizes to essentially nothing (but legality and zeroing vstart must be be done in all cases)
 	if (vd == source) {
 		return BRANCH(legal, SETG("vstart", UN(analysis->bits, 0)), NOP());
 	}
@@ -487,133 +555,6 @@ static RzILOpEffect *rvv_lift_vector_move(RzAnalysis *analysis, cs_insn *insn) {
 			RVV_LANEWISE_EFFECT_FULL_PHYREG, false, effect),
 		NOP());
 }
-
-static RzILOpEffect *rvv_copy_whole_registers(int vd, int vs2, unsigned nregs) {
-	RzILOpEffect *result = SETG(rvv_vreg_name(vd), VARG(rvv_vreg_name(vs2)));
-	for (unsigned j = 1; j < nregs; j++) {
-		result = SEQ2(result, SETG(rvv_vreg_name(vd + j), VARG(rvv_vreg_name(vs2 + j))));
-	}
-	return result;
-}
-
-static RzILOpEffect *rvv_copy_remaining_whole_registers(int vd, int vs2, unsigned nregs, ut32 xlen) {
-	RzILOpEffect *result = NOP();
-	for (unsigned chunk = 1; chunk < nregs; chunk++) {
-		result = SEQ2(result, BRANCH(ULT(VARL(RVV_CHUNK), UN(xlen, chunk)), SETG(rvv_vreg_name(vd + chunk), VARG(rvv_vreg_name(vs2 + chunk))), NOP()));
-	}
-	return result;
-}
-
-static RzILOpEffect *rvv_lift_whole_move(RzAnalysis *analysis, cs_insn *insn, unsigned nregs) {
-	cs_riscv *ri = &insn->detail->riscv;
-
-	int vd = rvv_vreg_index(ri->operands[0].reg);
-	int vs2 = rvv_vreg_index(ri->operands[1].reg);
-
-	if (!is_valid_base_for_group(vd, nregs == 1 ? 0 : nregs == 2 ? 1
-			    : nregs == 4                             ? 2
-								     : 3) ||
-		!is_valid_base_for_group(vs2, nregs == 1 ? 0 : nregs == 2 ? 1
-				: nregs == 4                              ? 2
-									  : 3)) {
-		return NOP();
-	}
-	RzILOpBitVector *width = CAST(RVV_VLEN, IL_FALSE, VARL(RVV_SEW));
-	RzILOpBitVector *value = rz_riscv_rvv_extract_element(RVV_VS2, rvv_chunk_offset(), DUP(width));
-	RzILOpEffect *update = SETL(RVV_DST, rz_riscv_rvv_deposit_element(RVV_DST, value, rvv_chunk_offset(), CAST(RVV_VLEN, IL_FALSE, VARL(RVV_SEW))));
-	RzILOpEffect *body = SEQ4(
-		SETL(RVV_LOCAL_LANE, SUB(VARL(RVV_I), VARL(RVV_CHUNK_BEGIN))),
-		SETL(RVV_BIT_OFFSET, MUL(CAST(RVV_VLEN, IL_FALSE, VARL(RVV_LOCAL_LANE)), CAST(RVV_VLEN, IL_FALSE, VARL(RVV_SEW)))),
-		update,
-		SETL(RVV_I, ADD(VARL(RVV_I), UN(analysis->bits, 1))));
-	RzILOpEffect *execute = SEQN(13,
-		SETL(RVV_SEW, rvv_sew_xlen(analysis->bits)),
-		SETL(RVV_ELEMENTS, DIV(UN(analysis->bits, RVV_VLEN), VARL(RVV_SEW))),
-		SETL(RVV_EVL, MUL(UN(analysis->bits, nregs), VARL(RVV_ELEMENTS))),
-		SETL(RVV_CHUNK, DIV(VARG("vstart"), VARL(RVV_ELEMENTS))),
-		SETL(RVV_CHUNK_BEGIN, MUL(VARL(RVV_CHUNK), VARL(RVV_ELEMENTS))),
-		SETL(RVV_CHUNK_END, ADD(VARL(RVV_CHUNK_BEGIN), VARL(RVV_ELEMENTS))),
-		SETL(RVV_I, VARG("vstart")),
-		SETL(RVV_VS2, rvv_select_physical_register(vs2, nregs, RVV_CHUNK, analysis->bits)),
-		SETL(RVV_DST, rvv_select_physical_register(vd, nregs, RVV_CHUNK, analysis->bits)),
-		REPEAT(AND(ULT(VARL(RVV_I), VARL(RVV_EVL)), ULT(VARL(RVV_I), VARL(RVV_CHUNK_END))), body),
-		BRANCH(ULT(VARG("vstart"), VARL(RVV_EVL)),
-			rvv_commit_physical_register(vd, nregs, RVV_CHUNK, RVV_DST, analysis->bits), NOP()),
-		rvv_copy_remaining_whole_registers(vd, vs2, nregs, analysis->bits),
-		SETG("vstart", UN(analysis->bits, 0)));
-	/* At vstart=0 this is a vtype-independent whole-register copy.  A nonzero
-	 * vstart selects one partial SEW chunk; all later physical registers copy whole. */
-	return BRANCH(IS_ZERO(VARG("vstart")),
-		SEQ2(rvv_copy_whole_registers(vd, vs2, nregs), SETG("vstart", UN(analysis->bits, 0))),
-		execute);
-}
-
-static RzILOpBitVector *rvv_vlmax(ut32 xlen, RzILOpBitVector *vtype) {
-	RzILOpBitVector *lmul = CAST(3, IL_FALSE, DUP(vtype));
-	RzILOpBitVector *base = ITE(EQ(DUP(lmul), UN(3, 1)), UN(xlen, 128),
-		ITE(EQ(DUP(lmul), UN(3, 2)), UN(xlen, 256), ITE(EQ(DUP(lmul), UN(3, 3)), UN(xlen, 512), ITE(EQ(DUP(lmul), UN(3, 5)), UN(xlen, 8), ITE(EQ(DUP(lmul), UN(3, 6)), UN(xlen, 16), ITE(EQ(lmul, UN(3, 7)), UN(xlen, 32), UN(xlen, 64)))))));
-	RzILOpBitVector *vsew = CAST(3, IL_FALSE, SHIFTR0(vtype, UN(xlen, 3)));
-	return SHIFTR0(base, CAST(xlen, IL_FALSE, vsew));
-}
-
-static RzILOpEffect *rvv_set_config(RzAnalysis *analysis, uint32_t rd,
-	RzILOpBitVector *avl, RzILOpBitVector *vtype, RzILOpBool *extra_legal) {
-	RzILOpBool *combination = NULL;
-	for (unsigned sewlog = 0; sewlog < 4; sewlog++) {
-		for (unsigned enc = 0; enc < 8; enc++) {
-			RvvLmulExponent lmul = rvv_lmul_exp(enc);
-			if (lmul.valid && (int)sewlog <= lmul.value + 3) {
-				combination = rvv_or(combination, AND(EQ(CAST(3, IL_FALSE, SHIFTR0(DUP(vtype), UN(analysis->bits, 3))), UN(3, sewlog)), EQ(CAST(3, IL_FALSE, DUP(vtype)), UN(3, enc))));
-			}
-		}
-	}
-	RzILOpBool *legal = AND(EQ(SHIFTR0(DUP(vtype), UN(analysis->bits, 8)), UN(analysis->bits, 0)),
-		AND(combination, extra_legal));
-	RzILOpBitVector *vlmax = rvv_vlmax(analysis->bits, DUP(vtype));
-	RzILOpBitVector *vl = ITE(ULE(DUP(avl), DUP(vlmax)), avl, vlmax);
-	RzILOpBitVector *vill = UN(analysis->bits, analysis->bits == 64 ? (1ULL << 63) : (1ULL << 31));
-	return SEQ2(
-		BRANCH(legal,
-			SEQ3(riscv_il_set_reg(rd, DUP(vl)), SETG("vl", vl), SETG("vtype", vtype)),
-			SEQ3(riscv_il_set_reg(rd, UN(analysis->bits, 0)), SETG("vl", UN(analysis->bits, 0)), SETG("vtype", vill))),
-		SETG("vstart", UN(analysis->bits, 0)));
-}
-
-static RzILOpEffect *rvv_lift_config_register_avl(RzAnalysis *analysis, cs_insn *insn, bool register_vtype) {
-	cs_riscv *ri = &insn->detail->riscv;
-	bool rd_is_zero = ri->operands[0].reg == RISCV_REG_X0;
-	bool rs1_is_zero = ri->operands[1].reg == RISCV_REG_X0;
-	RzILOpBitVector *vtype = register_vtype
-		? riscv_il_get_reg(analysis->bits, ri->operands[2].reg)
-		: UN(analysis->bits, ri->operands[2].imm);
-	RzILOpBitVector *avl;
-	RzILOpBool *extra_legal = IL_TRUE;
-	if (!rs1_is_zero) {
-		avl = riscv_il_get_reg(analysis->bits, ri->operands[1].reg);
-	} else if (!rd_is_zero) {
-		avl = UN(analysis->bits, UT64_MAX);
-	} else {
-		avl = VARG("vl");
-		extra_legal = EQ(rvv_vlmax(analysis->bits, DUP(vtype)), rvv_vlmax(analysis->bits, VARG("vtype")));
-	}
-	return rvv_set_config(analysis, ri->operands[0].reg, avl, vtype, extra_legal);
-}
-
-static RzILOpEffect *rvv_lift_config_immediate_avl(RzAnalysis *analysis, cs_insn *insn) {
-	cs_riscv *ri = &insn->detail->riscv;
-	return rvv_set_config(analysis, ri->operands[0].reg,
-		UN(analysis->bits, ri->operands[1].imm & 0x1f),
-		UN(analysis->bits, ri->operands[2].imm), IL_TRUE);
-}
-
-#define DEFINE_RVV_LIFTER(name, lift) \
-	RzILOpEffect *rz_riscv_lift_##name(RzAnalysis *analysis, RzAnalysisOp *op, \
-		cs_insn *insn, ut64 current_addr, size_t size) { \
-		(void)op; \
-		(void)current_addr; \
-		(void)size; \
-		return (lift); \
-	}
 
 #define RVV_BINARY_VALUE(operation_name, source1, source2) \
 	rz_riscv_rvv_binary_##operation_name(source1, source2, rvv_binary_width())
@@ -751,6 +692,18 @@ DEFINE_RVV_VI_SCALING_SHIFT_LIFTER(vssrl_vi, false)
 DEFINE_RVV_VV_SCALING_SHIFT_LIFTER(vssra_vv, true)
 DEFINE_RVV_VX_SCALING_SHIFT_LIFTER(vssra_vx, true)
 DEFINE_RVV_VI_SCALING_SHIFT_LIFTER(vssra_vi, true)
+DEFINE_RVV_LIFTER(vsaddu_vv, rvv_lift_vv_saturating(analysis, insn, RVV_SAT_ADDU))
+DEFINE_RVV_LIFTER(vsaddu_vx, rvv_lift_vx_saturating(analysis, insn, RVV_SAT_ADDU))
+DEFINE_RVV_LIFTER(vsaddu_vi, rvv_lift_vi_saturating(analysis, insn, RVV_SAT_ADDU))
+DEFINE_RVV_LIFTER(vsadd_vv, rvv_lift_vv_saturating(analysis, insn, RVV_SAT_ADD))
+DEFINE_RVV_LIFTER(vsadd_vx, rvv_lift_vx_saturating(analysis, insn, RVV_SAT_ADD))
+DEFINE_RVV_LIFTER(vsadd_vi, rvv_lift_vi_saturating(analysis, insn, RVV_SAT_ADD))
+DEFINE_RVV_LIFTER(vssubu_vv, rvv_lift_vv_saturating(analysis, insn, RVV_SAT_SUBU))
+DEFINE_RVV_LIFTER(vssubu_vx, rvv_lift_vx_saturating(analysis, insn, RVV_SAT_SUBU))
+DEFINE_RVV_LIFTER(vssub_vv, rvv_lift_vv_saturating(analysis, insn, RVV_SAT_SUB))
+DEFINE_RVV_LIFTER(vssub_vx, rvv_lift_vx_saturating(analysis, insn, RVV_SAT_SUB))
+DEFINE_RVV_LIFTER(vsmul_vv, rvv_lift_vv_saturating(analysis, insn, RVV_SAT_MUL))
+DEFINE_RVV_LIFTER(vsmul_vx, rvv_lift_vx_saturating(analysis, insn, RVV_SAT_MUL))
 
 DEFINE_RVV_VV_MIXED_ADD_SUB_LIFTER(vwaddu_vv, RVV_BINARY_WIDEN, false, false)
 DEFINE_RVV_VX_MIXED_ADD_SUB_LIFTER(vwaddu_vx, RVV_BINARY_WIDEN, false, false)
@@ -788,19 +741,6 @@ DEFINE_RVV_VV_NARROW_SHIFT_LIFTER(vnsra_wv, true)
 DEFINE_RVV_VX_NARROW_SHIFT_LIFTER(vnsra_wx, true)
 DEFINE_RVV_VI_NARROW_SHIFT_LIFTER(vnsra_wi, true)
 
-DEFINE_RVV_LIFTER(vzext_vf2, rvv_lift_integer_extend(analysis, insn, 2, false))
-DEFINE_RVV_LIFTER(vzext_vf4, rvv_lift_integer_extend(analysis, insn, 4, false))
-DEFINE_RVV_LIFTER(vzext_vf8, rvv_lift_integer_extend(analysis, insn, 8, false))
-DEFINE_RVV_LIFTER(vsext_vf2, rvv_lift_integer_extend(analysis, insn, 2, true))
-DEFINE_RVV_LIFTER(vsext_vf4, rvv_lift_integer_extend(analysis, insn, 4, true))
-DEFINE_RVV_LIFTER(vsext_vf8, rvv_lift_integer_extend(analysis, insn, 8, true))
-
-DEFINE_RVV_LIFTER(vsetvli, rvv_lift_config_register_avl(analysis, insn, false))
-DEFINE_RVV_LIFTER(vsetivli, rvv_lift_config_immediate_avl(analysis, insn))
-DEFINE_RVV_LIFTER(vsetvl, rvv_lift_config_register_avl(analysis, insn, true))
-
 DEFINE_RVV_LIFTER(vmv_v_v, rvv_lift_vector_move(analysis, insn))
-DEFINE_RVV_LIFTER(vmv1r_v, rvv_lift_whole_move(analysis, insn, 1))
-DEFINE_RVV_LIFTER(vmv2r_v, rvv_lift_whole_move(analysis, insn, 2))
-DEFINE_RVV_LIFTER(vmv4r_v, rvv_lift_whole_move(analysis, insn, 4))
-DEFINE_RVV_LIFTER(vmv8r_v, rvv_lift_whole_move(analysis, insn, 8))
+DEFINE_RVV_LIFTER(vmv_v_x, rvv_lift_elementwise_splat(analysis, insn, rvv_x_element_operand(analysis, insn, 1, rvv_binary_width())))
+DEFINE_RVV_LIFTER(vmv_v_i, rvv_lift_elementwise_splat(analysis, insn, rvv_simm5_element_operand(insn, 1, rvv_binary_width())))
