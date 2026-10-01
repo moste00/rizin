@@ -4,11 +4,20 @@
 #ifndef RISCV_IL_V_H
 #define RISCV_IL_V_H
 
-#include "riscv_il.h"
+#include "../riscv_il.h"
 
 #define DECLARE_RISCV_VECTOR_LIFTER(name) \
 	RzILOpEffect *rz_riscv_lift_##name(RZ_BORROW RZ_NONNULL RzAnalysis *analysis, \
 		RZ_NONNULL RzAnalysisOp *op, RZ_NONNULL cs_insn *insn, ut64 current_addr, size_t size);
+
+#define DEFINE_RVV_LIFTER(name, lift) \
+	RzILOpEffect *rz_riscv_lift_##name(RzAnalysis *analysis, RzAnalysisOp *op, \
+		cs_insn *insn, ut64 current_addr, size_t size) { \
+		(void)op; \
+		(void)current_addr; \
+		(void)size; \
+		return (lift); \
+	}
 
 DECLARE_RISCV_VECTOR_LIFTER(vadd_vv)
 DECLARE_RISCV_VECTOR_LIFTER(vsub_vv)
@@ -40,6 +49,11 @@ DECLARE_RISCV_VECTOR_LIFTER(vasubu_vv)
 DECLARE_RISCV_VECTOR_LIFTER(vasub_vv)
 DECLARE_RISCV_VECTOR_LIFTER(vssrl_vv)
 DECLARE_RISCV_VECTOR_LIFTER(vssra_vv)
+DECLARE_RISCV_VECTOR_LIFTER(vsaddu_vv)
+DECLARE_RISCV_VECTOR_LIFTER(vsadd_vv)
+DECLARE_RISCV_VECTOR_LIFTER(vssubu_vv)
+DECLARE_RISCV_VECTOR_LIFTER(vssub_vv)
+DECLARE_RISCV_VECTOR_LIFTER(vsmul_vv)
 DECLARE_RISCV_VECTOR_LIFTER(vwaddu_vv)
 DECLARE_RISCV_VECTOR_LIFTER(vwadd_vv)
 DECLARE_RISCV_VECTOR_LIFTER(vwsubu_vv)
@@ -98,6 +112,13 @@ DECLARE_RISCV_VECTOR_LIFTER(vssrl_vx)
 DECLARE_RISCV_VECTOR_LIFTER(vssrl_vi)
 DECLARE_RISCV_VECTOR_LIFTER(vssra_vx)
 DECLARE_RISCV_VECTOR_LIFTER(vssra_vi)
+DECLARE_RISCV_VECTOR_LIFTER(vsaddu_vx)
+DECLARE_RISCV_VECTOR_LIFTER(vsaddu_vi)
+DECLARE_RISCV_VECTOR_LIFTER(vsadd_vx)
+DECLARE_RISCV_VECTOR_LIFTER(vsadd_vi)
+DECLARE_RISCV_VECTOR_LIFTER(vssubu_vx)
+DECLARE_RISCV_VECTOR_LIFTER(vssub_vx)
+DECLARE_RISCV_VECTOR_LIFTER(vsmul_vx)
 DECLARE_RISCV_VECTOR_LIFTER(vwaddu_vx)
 DECLARE_RISCV_VECTOR_LIFTER(vwadd_vx)
 DECLARE_RISCV_VECTOR_LIFTER(vwsubu_vx)
@@ -128,6 +149,8 @@ DECLARE_RISCV_VECTOR_LIFTER(vsetvli)
 DECLARE_RISCV_VECTOR_LIFTER(vsetivli)
 DECLARE_RISCV_VECTOR_LIFTER(vsetvl)
 DECLARE_RISCV_VECTOR_LIFTER(vmv_v_v)
+DECLARE_RISCV_VECTOR_LIFTER(vmv_v_x)
+DECLARE_RISCV_VECTOR_LIFTER(vmv_v_i)
 DECLARE_RISCV_VECTOR_LIFTER(vmv1r_v)
 DECLARE_RISCV_VECTOR_LIFTER(vmv2r_v)
 DECLARE_RISCV_VECTOR_LIFTER(vmv4r_v)

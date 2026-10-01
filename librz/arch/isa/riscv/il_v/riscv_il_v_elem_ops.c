@@ -10,7 +10,7 @@
 RzILOpBitVector *rz_riscv_rvv_element_const(ut64 value) {
 	return UN(RVV_ELEMENT_BITS, value);
 }
-
+//SHIFTR0(DUP(all_ones), SUB(UN(RVV_VLEN, RVV_VLEN), VARL(RVV_EFFECT_END_BIT))),
 static RzILOpBitVector *rvv_element_mask(RzILOpBitVector *width) {
 	return SHIFTR0(LOGNOT(rz_riscv_rvv_element_const(0)), SUB(rz_riscv_rvv_element_const(RVV_ELEMENT_BITS), width));
 }
