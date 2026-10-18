@@ -40,18 +40,9 @@ static RzILOpEffect *rvv_lift_integer_extend(RzAnalysis *analysis, cs_insn *insn
 	RzILOpEffect *update = SETL(RVV_DST_PHYREG,
 		rz_riscv_rvv_deposit_element(RVV_DST_PHYREG, result, VARL(RVV_LARGE_EEW_BIT_OFFSET),
 			CAST(RVV_VLEN, IL_FALSE, VARL(RVV_LARGE_EEW))));
-	RvvOperandsEEWInfo eew_info = {
-		.relative_size = OPERANDS_EEW_SMALL_AND_LARGE,
-		.small_and_large = {
-			.small_eew_operands = { RVV_OPERAND_SRC1, RVV_OPERAND_NONE },
-			.large_eew_operands = { RVV_OPERAND_DST, RVV_OPERAND_NONE },
-			.small_eew = rvv_eew_for_shift(analysis->bits, -shift),
-			.large_eew = rvv_eew_for_shift(analysis->bits, 0),
-		},
-	};
 	return BRANCH(legal,
-		foreach_vec_element_lanewise(analysis, vd, vs2, -1, eew_info,
-			RVV_LANEWISE_EFFECT_ONE_ELEMENT, masked, update),
+		foreach_vec_element_lanewise(analysis, &layout,
+			RVV_LANEWISE_EFFECT_ONE_ELEMENT, update),
 		NOP());
 }
 
