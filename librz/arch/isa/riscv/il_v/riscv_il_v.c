@@ -225,49 +225,6 @@ static RvvSaturatingResult rvv_binary_saturating(RzAnalysis *analysis,
 	return result;
 }
 
-typedef struct {
-	RvvOperandsEEWRelativeSize relative_size;
-	RvvOperandRole small_eew_operands[2];
-	RvvOperandRole large_eew_operands[2];
-} RvvBinaryEEWGroups;
-
-static const RvvBinaryEEWGroups *rvv_binary_eew_groups(const RvvOperandLayout *layout) {
-	static const RvvBinaryEEWGroups equal = {
-		.relative_size = ALL_OPERANDS_EQUAL_EEW,
-	};
-	static const RvvBinaryEEWGroups widen = {
-		.relative_size = OPERANDS_EEW_SMALL_AND_LARGE,
-		.small_eew_operands = { RVV_OPERAND_SRC1, RVV_OPERAND_SRC2 },
-		.large_eew_operands = { RVV_OPERAND_DST, RVV_OPERAND_NONE },
-	};
-	static const RvvBinaryEEWGroups widen_wide_source = {
-		.relative_size = OPERANDS_EEW_SMALL_AND_LARGE,
-		.small_eew_operands = { RVV_OPERAND_SRC2, RVV_OPERAND_NONE },
-		.large_eew_operands = { RVV_OPERAND_DST, RVV_OPERAND_SRC1 },
-	};
-	static const RvvBinaryEEWGroups narrow = {
-		.relative_size = OPERANDS_EEW_SMALL_AND_LARGE,
-		.small_eew_operands = { RVV_OPERAND_DST, RVV_OPERAND_SRC2 },
-		.large_eew_operands = { RVV_OPERAND_SRC1, RVV_OPERAND_NONE },
-	};
-	int destination = layout->destination_eew_shift;
-	int source1 = layout->source1_eew_shift;
-	int source2 = layout->source2_eew_shift;
-	if (destination == source1 && source1 == source2) {
-		return &equal;
-	}
-	if (source1 == source2 && source1 < destination) {
-		return &widen;
-	}
-	if (source2 < destination && destination == source1) {
-		return &widen_wide_source;
-	}
-	if (destination == source2 && destination < source1) {
-		return &narrow;
-	}
-	return NULL;
-}
-
 /**
  * Lift an equal-EEW elementwise operation with ordinary vector data in vd and
  * vs2, plus an optional vector in vs1. A negative optional_vs1 denotes a
@@ -295,11 +252,9 @@ static RzILOpEffect *rvv_lift_elementwise_eew_equals_sew(RzAnalysis *analysis,
 	if (effect) {
 		update = SEQ2(update, effect);
 	}
-	const RvvBinaryEEWGroups *eew_groups = rvv_binary_eew_groups(&layout);
-	RvvOperandsEEWInfo eew_info = { .relative_size = eew_groups->relative_size };
 	return BRANCH(legal,
-		foreach_vec_element_lanewise(analysis, vd, vs2, optional_vs1, eew_info,
-			RVV_LANEWISE_EFFECT_ONE_ELEMENT, masked, update),
+		foreach_vec_element_lanewise(analysis, &layout,
+			RVV_LANEWISE_EFFECT_ONE_ELEMENT, update),
 		NOP());
 }
 
@@ -444,7 +399,7 @@ static RzILOpBitVector *rvv_mixed_width_shift_right(RvvMixedWidthBinaryLayout wi
 		: rz_riscv_rvv_binary_srl(source1, source2, source1_width);
 }
 
-static RzILOpEffect *rvv_lift_mixed_width_binary_core(RzAnalysis *analysis,
+static RzILOpEffect *rvv_lift_elementwise_mixed_eews(RzAnalysis *analysis,
 	int vd, int vs2, int optional_vs1, bool masked,
 	RvvMixedWidthBinaryLayout width_layout, RzILOpBitVector *value) {
 	RvvOperandLayout layout = {
@@ -463,36 +418,16 @@ static RzILOpEffect *rvv_lift_mixed_width_binary_core(RzAnalysis *analysis,
 			rvv_mixed_width_operand_offset(width_layout, RVV_OPERAND_DST),
 			rvv_mixed_width_operand_width(width_layout, RVV_OPERAND_DST)));
 
-	const RvvBinaryEEWGroups *eew_groups = rvv_binary_eew_groups(&layout);
-	int small_eew_shift = RZ_MIN(layout.destination_eew_shift,
-		RZ_MIN(layout.source1_eew_shift, layout.source2_eew_shift));
-	int large_eew_shift = RZ_MAX(layout.destination_eew_shift,
-		RZ_MAX(layout.source1_eew_shift, layout.source2_eew_shift));
-	RvvOperandsEEWInfo eew_info = {
-		.relative_size = eew_groups->relative_size,
-		.small_and_large = {
-			.small_eew_operands = {
-				eew_groups->small_eew_operands[0],
-				eew_groups->small_eew_operands[1],
-			},
-			.large_eew_operands = {
-				eew_groups->large_eew_operands[0],
-				eew_groups->large_eew_operands[1],
-			},
-			.small_eew = rvv_eew_for_shift(analysis->bits, small_eew_shift),
-			.large_eew = rvv_eew_for_shift(analysis->bits, large_eew_shift),
-		},
-	};
 	return BRANCH(legal,
-		foreach_vec_element_lanewise(analysis, vd, vs2, optional_vs1, eew_info,
-			RVV_LANEWISE_EFFECT_ONE_ELEMENT, masked, update),
+		foreach_vec_element_lanewise(analysis, &layout,
+			RVV_LANEWISE_EFFECT_ONE_ELEMENT, update),
 		NOP());
 }
 
 static RzILOpEffect *rvv_lift_vv_mixed_width_binary(RzAnalysis *analysis, cs_insn *insn,
 	RvvMixedWidthBinaryLayout width_layout, RzILOpBitVector *value) {
 	cs_riscv *ri = &insn->detail->riscv;
-	return rvv_lift_mixed_width_binary_core(analysis,
+	return rvv_lift_elementwise_mixed_eews(analysis,
 		rvv_vreg_index(ri->operands[0].reg),
 		rvv_vreg_index(ri->operands[1].reg),
 		rvv_vreg_index(ri->operands[2].reg),
@@ -502,7 +437,7 @@ static RzILOpEffect *rvv_lift_vv_mixed_width_binary(RzAnalysis *analysis, cs_ins
 static RzILOpEffect *rvv_lift_vx_mixed_width_binary(RzAnalysis *analysis, cs_insn *insn,
 	unsigned vector_operand, RvvMixedWidthBinaryLayout width_layout, RzILOpBitVector *value) {
 	cs_riscv *ri = &insn->detail->riscv;
-	return rvv_lift_mixed_width_binary_core(analysis,
+	return rvv_lift_elementwise_mixed_eews(analysis,
 		rvv_vreg_index(ri->operands[0].reg),
 		rvv_vreg_index(ri->operands[vector_operand].reg), -1,
 		rvv_has_mask_operand(ri, 3), width_layout, value);
@@ -511,7 +446,7 @@ static RzILOpEffect *rvv_lift_vx_mixed_width_binary(RzAnalysis *analysis, cs_ins
 static RzILOpEffect *rvv_lift_vi_mixed_width_binary(RzAnalysis *analysis, cs_insn *insn,
 	RvvMixedWidthBinaryLayout width_layout, RzILOpBitVector *value) {
 	cs_riscv *ri = &insn->detail->riscv;
-	return rvv_lift_mixed_width_binary_core(analysis,
+	return rvv_lift_elementwise_mixed_eews(analysis,
 		rvv_vreg_index(ri->operands[0].reg),
 		rvv_vreg_index(ri->operands[1].reg), -1,
 		rvv_has_mask_operand(ri, 3), width_layout, value);
@@ -549,10 +484,9 @@ static RzILOpEffect *rvv_lift_vector_move(RzAnalysis *analysis, cs_insn *insn) {
 				CAST(RVV_VLEN, IL_FALSE, VARL(RVV_EEW)))),
 		SETL(RVV_RANGE_MASK, range_mask),
 		update);
-	RvvOperandsEEWInfo eew_info = { .relative_size = ALL_OPERANDS_EQUAL_EEW };
 	return BRANCH(legal,
-		foreach_vec_element_lanewise(analysis, vd, source, -1, eew_info,
-			RVV_LANEWISE_EFFECT_FULL_PHYREG, false, effect),
+		foreach_vec_element_lanewise(analysis, &layout,
+			RVV_LANEWISE_EFFECT_FULL_PHYREG, effect),
 		NOP());
 }
 

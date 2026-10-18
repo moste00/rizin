@@ -8,6 +8,14 @@
 
 #include <rz_il/rz_il_opbuilder_begin.h>
 
+typedef struct {
+	bool equal_eews;
+	RvvOperandRole small_eew_operands[2];
+	RvvOperandRole large_eew_operands[2];
+	RzILOpBitVector *small_eew;
+	RzILOpBitVector *large_eew;
+} RvvLanewiseEEWInfo;
+
 /**
  * \file
  * Pseudocode for the two forms of the generated lanewise loop. The reload
@@ -355,6 +363,49 @@ static bool rvv_eew_group_contains(const RvvOperandRole operands[2], RvvOperandR
 	return operands[0] == operand || operands[1] == operand;
 }
 
+static void rvv_add_operand_to_eew_group(RvvOperandRole operands[2], RvvOperandRole operand) {
+	if (operands[0] == RVV_OPERAND_NONE) {
+		operands[0] = operand;
+	} else {
+		operands[1] = operand;
+	}
+}
+
+static void rvv_group_operand_by_eew(RvvLanewiseEEWInfo *info,
+	RvvOperandRole operand, int eew_shift, int small_eew_shift) {
+	rvv_add_operand_to_eew_group(eew_shift == small_eew_shift
+			? info->small_eew_operands
+			: info->large_eew_operands,
+		operand);
+}
+
+static RvvLanewiseEEWInfo rvv_lanewise_eew_info(const RvvOperandLayout *layout) {
+	/* Every shift participates even when its base is negative. Such an operand
+	 * may be a scalar embedded in the lane expression, and a zero shift also
+	 * anchors SEW when all physical vector operands are wider than SEW. */
+	int small_eew_shift = RZ_MIN(layout->destination_eew_shift,
+		RZ_MIN(layout->source1_eew_shift, layout->source2_eew_shift));
+	int large_eew_shift = RZ_MAX(layout->destination_eew_shift,
+		RZ_MAX(layout->source1_eew_shift, layout->source2_eew_shift));
+
+	RvvLanewiseEEWInfo info = {
+		.equal_eews = small_eew_shift == large_eew_shift,
+	};
+	if (info.equal_eews) {
+		return info;
+	}
+
+	info.small_eew = rvv_eew_for_shift(layout->xlen, small_eew_shift);
+	info.large_eew = rvv_eew_for_shift(layout->xlen, large_eew_shift);
+	rvv_group_operand_by_eew(&info, RVV_OPERAND_DST,
+		layout->destination_eew_shift, small_eew_shift);
+	rvv_group_operand_by_eew(&info, RVV_OPERAND_SRC1,
+		layout->source1_eew_shift, small_eew_shift);
+	rvv_group_operand_by_eew(&info, RVV_OPERAND_SRC2,
+		layout->source2_eew_shift, small_eew_shift);
+	return info;
+}
+
 static RzILOpEffect *rvv_select_source_phyreg(RzAnalysis *analysis, int source_base,
 	const char *source_phyreg_index, const char *source_phyreg) {
 	return SETL(source_phyreg,
@@ -420,9 +471,9 @@ static RzILOpEffect *rvv_build_equal_eew_phyreg_reload(RzAnalysis *analysis,
  * Pseudocode: \ref rvv_small_large_eew_reload_pseudocode "small-and-large-EEW reload".
  */
 static RzILOpEffect *rvv_build_small_large_eew_phyreg_reload(RzAnalysis *analysis,
-	int destination_base, int source1_base, int source2_base, const RvvOperandsEEWInfo *eew_info) {
-	const RvvOperandRole *small_operands = eew_info->small_and_large.small_eew_operands;
-	const RvvOperandRole *large_operands = eew_info->small_and_large.large_eew_operands;
+	int destination_base, int source1_base, int source2_base, const RvvLanewiseEEWInfo *eew_info) {
+	const RvvOperandRole *small_operands = eew_info->small_eew_operands;
+	const RvvOperandRole *large_operands = eew_info->large_eew_operands;
 	RzILOpEffect *large_prepare = SEQ2(
 		SETL(RVV_LARGE_EEW_PHYREG_OFFSET_IN_GROUP,
 			DIV(VARL(RVV_ELEM_INDEX), VARL(RVV_LARGE_EEW_ELEMENTS_PER_PHYREG))),
@@ -530,7 +581,7 @@ static RzILOpEffect *rvv_build_equal_eew_initialization(RzAnalysis *analysis,
  * Pseudocode: \ref rvv_small_large_eew_initialization_pseudocode "small-and-large-EEW initialization".
  */
 static RzILOpEffect *rvv_build_small_large_eew_initialization(RzAnalysis *analysis,
-	int source1_base, int source2_base, const RvvOperandsEEWInfo *eew_info) {
+	int source1_base, int source2_base, const RvvLanewiseEEWInfo *eew_info) {
 	RzILOpEffect *initialize_source1 = source1_base >= 0
 		? SETL(RVV_SRC1_PHYREG, UN(RVV_VLEN, 0))
 		: NOP();
@@ -538,8 +589,8 @@ static RzILOpEffect *rvv_build_small_large_eew_initialization(RzAnalysis *analys
 		? SETL(RVV_SRC2_PHYREG, UN(RVV_VLEN, 0))
 		: NOP();
 	RzILOpEffect *initialize_eew = SEQN(8,
-		SETL(RVV_SMALL_EEW, CAST(analysis->bits, IL_FALSE, eew_info->small_and_large.small_eew)),
-		SETL(RVV_LARGE_EEW, CAST(analysis->bits, IL_FALSE, eew_info->small_and_large.large_eew)),
+		SETL(RVV_SMALL_EEW, CAST(analysis->bits, IL_FALSE, eew_info->small_eew)),
+		SETL(RVV_LARGE_EEW, CAST(analysis->bits, IL_FALSE, eew_info->large_eew)),
 		SETL(RVV_SMALL_EEW_ELEMENTS_PER_PHYREG,
 			DIV(UN(analysis->bits, RVV_VLEN), VARL(RVV_SMALL_EEW))),
 		SETL(RVV_LARGE_EEW_ELEMENTS_PER_PHYREG,
@@ -642,26 +693,32 @@ static RzILOpEffect *rvv_build_small_large_eew_body(RzAnalysis *analysis, RvvLan
  * \ref rvv_small_large_eew_finalization_pseudocode "small-and-large-EEW finalization".
  */
 RzILOpEffect *foreach_vec_element_lanewise(RzAnalysis *analysis,
-	int destination_base, int source1_base, int source2_base, RvvOperandsEEWInfo eew_info,
-	RvvLanewiseEffectSize effect_size, bool masked, RzILOpEffect *lanewise_effect) {
+	const RvvOperandLayout *layout, RvvLanewiseEffectSize effect_size,
+	RzILOpEffect *lanewise_effect) {
+	int destination_base = layout->destination_base;
+	int source1_base = layout->source1_base;
+	int source2_base = layout->source2_base;
+	RvvLanewiseEEWInfo eew_info = rvv_lanewise_eew_info(layout);
 	RzILOpEffect *initialize;
 	RzILOpEffect *reload;
 	RzILOpEffect *body;
 	const char *destination_phyreg_index;
-	if (eew_info.relative_size == ALL_OPERANDS_EQUAL_EEW) {
+	if (eew_info.equal_eews) {
 		initialize = rvv_build_equal_eew_initialization(analysis, source1_base, source2_base);
 		reload = rvv_build_equal_eew_phyreg_reload(analysis,
 			destination_base, source1_base, source2_base);
-		body = rvv_build_equal_eew_body(analysis, effect_size, masked, reload, lanewise_effect);
+		body = rvv_build_equal_eew_body(analysis, effect_size,
+			layout->masked, reload, lanewise_effect);
 		destination_phyreg_index = RVV_PHYREG_OFFSET_IN_GROUP;
 	} else {
 		initialize = rvv_build_small_large_eew_initialization(analysis,
 			source1_base, source2_base, &eew_info);
 		reload = rvv_build_small_large_eew_phyreg_reload(analysis,
 			destination_base, source1_base, source2_base, &eew_info);
-		body = rvv_build_small_large_eew_body(analysis, effect_size, masked, reload, lanewise_effect);
+		body = rvv_build_small_large_eew_body(analysis, effect_size,
+			layout->masked, reload, lanewise_effect);
 		bool destination_is_small = rvv_eew_group_contains(
-			eew_info.small_and_large.small_eew_operands, RVV_OPERAND_DST);
+			eew_info.small_eew_operands, RVV_OPERAND_DST);
 		destination_phyreg_index = destination_is_small
 			? RVV_SMALL_EEW_PHYREG_OFFSET_IN_GROUP
 			: RVV_LARGE_EEW_PHYREG_OFFSET_IN_GROUP;

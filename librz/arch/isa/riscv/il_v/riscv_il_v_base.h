@@ -15,6 +15,13 @@ typedef struct {
 	st8 value;
 } RvvLmulExponent;
 
+typedef enum {
+	RVV_OPERAND_NONE,
+	RVV_OPERAND_DST,
+	RVV_OPERAND_SRC1,
+	RVV_OPERAND_SRC2,
+} RvvOperandRole;
+
 typedef struct {
 	ut32 xlen;
 	int destination_base;
