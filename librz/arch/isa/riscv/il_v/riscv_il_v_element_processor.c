@@ -65,6 +65,21 @@ RzILOpBitVector *rvv_elements_rsub(RzILOpBitVector *a, RzILOpBitVector *b, const
 	return SUB(b, a);
 }
 
+/* a + b + carry, where carry is a 0/1 element (the v0 bit). */
+RzILOpBitVector *rvv_elements_adc(RzILOpBitVector *a, RzILOpBitVector *b, RzILOpBitVector *carry) {
+	return ADD(ADD(a, b), carry);
+}
+
+/* a - b - borrow, where borrow is a 0/1 element (the v0 bit). */
+RzILOpBitVector *rvv_elements_sbc(RzILOpBitVector *a, RzILOpBitVector *b, RzILOpBitVector *borrow) {
+	return SUB(SUB(a, b), borrow);
+}
+
+/* select ? b : a, where select is a 0/1 element (the v0 bit). */
+RzILOpBitVector *rvv_elements_merge(RzILOpBitVector *a, RzILOpBitVector *b, RzILOpBitVector *select) {
+	return ITE(NON_ZERO(select), b, a);
+}
+
 RzILOpBitVector *rvv_elements_and(RzILOpBitVector *a, RzILOpBitVector *b, const char *width_varname) {
 	return LOGAND(a, b);
 }
@@ -362,4 +377,65 @@ RzILOpBitVector *rvv_elements_widening_macc(RzILOpBitVector *source1, const char
 	return ADD(rvv_elements_widening_mul(source1, source1_width_varname, source1_signed,
 			   source2, source2_width_varname, source2_signed),
 		old_destination);
+}
+
+/* ------------- mask-producing: SEW-wide inputs contract to one bit ------------- */
+/* Operands arrive zero-extended from width_varname bits, so the unsigned
+ * comparisons work on them directly; the signed ones sign-extend first. */
+
+/* a == b */
+RzILOpBool *rvv_elements_mseq(RzILOpBitVector *a, RzILOpBitVector *b, const char *width_varname) {
+	return EQ(a, b);
+}
+
+/* a != b */
+RzILOpBool *rvv_elements_msne(RzILOpBitVector *a, RzILOpBitVector *b, const char *width_varname) {
+	return INV(EQ(a, b));
+}
+
+/* a < b, unsigned */
+RzILOpBool *rvv_elements_msltu(RzILOpBitVector *a, RzILOpBitVector *b, const char *width_varname) {
+	return ULT(a, b);
+}
+
+/* a <= b, unsigned */
+RzILOpBool *rvv_elements_msleu(RzILOpBitVector *a, RzILOpBitVector *b, const char *width_varname) {
+	return ULE(a, b);
+}
+
+/* a > b, unsigned */
+RzILOpBool *rvv_elements_msgtu(RzILOpBitVector *a, RzILOpBitVector *b, const char *width_varname) {
+	return UGT(a, b);
+}
+
+/* a < b, signed */
+RzILOpBool *rvv_elements_mslt(RzILOpBitVector *a, RzILOpBitVector *b, const char *width_varname) {
+	return SLT(rvv_elements_sign_extend(a, width_varname), rvv_elements_sign_extend(b, width_varname));
+}
+
+/* a <= b, signed */
+RzILOpBool *rvv_elements_msle(RzILOpBitVector *a, RzILOpBitVector *b, const char *width_varname) {
+	return SLE(rvv_elements_sign_extend(a, width_varname), rvv_elements_sign_extend(b, width_varname));
+}
+
+/* a > b, signed */
+RzILOpBool *rvv_elements_msgt(RzILOpBitVector *a, RzILOpBitVector *b, const char *width_varname) {
+	return SGT(rvv_elements_sign_extend(a, width_varname), rvv_elements_sign_extend(b, width_varname));
+}
+
+/* Bit width_varname of value: the carry or borrow out of a width-bit operation
+ * computed in the wide container on zero-extended operands. */
+static RzILOpBool *rvv_elements_bit_above_width(RzILOpBitVector *value, const char *width_varname) {
+	return NON_ZERO(LOGAND(SHIFTR0(value, rvv_elements_width(width_varname)), rvv_elements_const(1)));
+}
+
+/* Carry out of a + b + carry, where carry is 0/1. */
+RzILOpBool *rvv_elements_madc(RzILOpBitVector *a, RzILOpBitVector *b, RzILOpBitVector *carry, const char *width_varname) {
+	return rvv_elements_bit_above_width(ADD(ADD(a, b), carry), width_varname);
+}
+
+/* Borrow out of a - b - borrow, where borrow is 0/1: the difference is negative
+ * exactly when bit width (and every bit above it) is set. */
+RzILOpBool *rvv_elements_msbc(RzILOpBitVector *a, RzILOpBitVector *b, RzILOpBitVector *borrow, const char *width_varname) {
+	return rvv_elements_bit_above_width(SUB(SUB(a, b), borrow), width_varname);
 }

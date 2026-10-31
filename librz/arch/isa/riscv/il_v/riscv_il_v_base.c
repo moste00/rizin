@@ -201,6 +201,10 @@ static bool rvv_source_layout_ok(const RvvOperandLayout *l, int lexp, int dregs,
 	int sstart = source_base;
 	int send = source_base + sregs;
 	bool overlap = dstart < send && sstart < dend;
+	if (overlap && l->destination_kind == RVV_DESTINATION_MASK) {
+		/* EEW = 1 is narrower than any source: overlap only at the source's lowest register. */
+		return l->destination_base == source_base;
+	}
 	if (!overlap || l->destination_eew_shift == source_eew_shift) {
 		return true;
 	}
@@ -238,17 +242,20 @@ RzILOpBool *rvv_layout_legal(const RvvOperandLayout *layout, ut32 xlen) {
 	RzILOpBool *choices = NULL;
 	for (unsigned enc = 0; enc < 8; enc++) {
 		RvvLmulExponent lmul = rvv_lmul_exp(enc);
-		if (!lmul.valid || !is_valid_base_for_group(layout->destination_base, lmul.value + layout->destination_eew_shift)) {
+		bool mask_destination = layout->destination_kind == RVV_DESTINATION_MASK;
+		/* A mask destination is one register at any base. */
+		if (!lmul.valid || (!mask_destination && !is_valid_base_for_group(layout->destination_base, lmul.value + layout->destination_eew_shift))) {
 			continue;
 		}
 		int lexp = lmul.value;
 		int dexp = lexp + layout->destination_eew_shift;
-		int dregs = rvv_regs_for_exp(dexp);
+		int dregs = mask_destination ? 1 : rvv_regs_for_exp(dexp);
 		bool ok = rvv_source_layout_ok(layout, lexp, dregs,
 				  layout->source1_base, layout->source1_eew_shift) &&
 			rvv_source_layout_ok(layout, lexp, dregs,
 				layout->source2_base, layout->source2_eew_shift);
-		if (layout->masked && !layout->mask_result && layout->destination_base == 0) {
+		/* A masked instruction may write v0 only when it writes a mask value. */
+		if (layout->masked && !mask_destination && layout->destination_base == 0) {
 			ok = false;
 		}
 		if (ok) {

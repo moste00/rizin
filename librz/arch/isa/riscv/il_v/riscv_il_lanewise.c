@@ -205,6 +205,18 @@ typedef struct {
  *                              [[:]] _rvv_large_eew_phyreg_offset_in_group,
  *         _rvv_dst_phyreg);
  * vstart = 0;
+ *
+ * Mask destination (RVV_DESTINATION_MASK, equal-EEW form only)
+ * ============================================================
+ *
+ * The destination is one mask register holding bit i for element i, and
+ * VLEN >= VLMAX, so it is never paged. Relative to the equal-EEW form:
+ *   initialization: _rvv_mask_eew = 1; _rvv_dst_phyreg = vd;   (instead of 0)
+ *   reload:         no commit and no destination select; only sources page
+ *   deposit:        1 bit at _rvv_elem_index                    (not _rvv_eew_bit_offset)
+ *   finalization:   vd = _rvv_dst_phyreg;                       (unconditional)
+ * The sources and v0 are read from their pre-instruction values throughout,
+ * because vd is written back only after the loop.
  */
 
 /*
@@ -217,7 +229,7 @@ typedef struct {
  * IL cursor identifying the current logical vector element.
  * Example: execution starts at vstart = 34, so _rvv_elem_index = 34.
  */
-static const char *const RVV_ELEM_INDEX = "_rvv_elem_index";
+const char *const RVV_ELEM_INDEX = "_rvv_elem_index";
 
 /**
  * Element width, in bits, used by the equal-EEW loop.
@@ -334,6 +346,11 @@ const char *const RVV_EFFECT_END_ELEM = "_rvv_effect_end_elem";
 static const char *const RVV_EFFECT_ELEM_COUNT = "_rvv_effect_elem_count";
 
 /**
+ * Width, in bits, of one element of a mask destination: always 1.
+ */
+static const char *const RVV_MASK_EEW = "_rvv_mask_eew";
+
+/**
  * Flag indicating whether the physical-register scratchpads hold selected register values.
  * Example: after the first reload, _rvv_phyreg_scratchpads_valid = 1.
  */
@@ -383,6 +400,10 @@ static void rvv_group_operand_by_eew(RvvLanewiseEEWInfo *info,
 /* Names of the locals foreach_vec_element_lanewise() defines for role's
  * element width and bit offset under this layout. */
 RvvElementLocals rvv_layout_element_locals(const RvvOperandLayout *layout, RvvOperandRole role) {
+	if (role == RVV_OPERAND_DST && layout->destination_kind == RVV_DESTINATION_MASK) {
+		/* bit i of the single destination register */
+		return (RvvElementLocals){ RVV_MASK_EEW, RVV_ELEM_INDEX };
+	}
 	if (rvv_layout_min_shift(layout) == rvv_layout_max_shift(layout)) {
 		return (RvvElementLocals){ RVV_EEW, RVV_EEW_BIT_OFFSET };
 	}
@@ -486,7 +507,8 @@ static RzILOpEffect *rvv_set_eew_phyreg_geometry(const char *eew, const char *el
  * Pseudocode: \ref rvv_equal_eew_reload_pseudocode "equal-EEW reload".
  */
 static RzILOpEffect *rvv_build_equal_eew_phyreg_reload(RzAnalysis *analysis,
-	int destination_base, int source1_base, int source2_base) {
+	RvvDestinationKind destination_kind, int destination_base, int source1_base, int source2_base) {
+	bool page_destination = destination_kind == RVV_DESTINATION_GROUP;
 	RzILOpEffect *load_source1 = source1_base >= 0
 		? rvv_select_source_phyreg(analysis, source1_base, RVV_PHYREG_OFFSET_IN_GROUP, RVV_SRC1_PHYREG)
 		: NOP();
@@ -495,12 +517,16 @@ static RzILOpEffect *rvv_build_equal_eew_phyreg_reload(RzAnalysis *analysis,
 		: NOP();
 	RzILOpEffect *reload = SEQN(7,
 		// commit the scratchpad destination before loading a new one, only if the scratchpads are valid
-		rvv_commit_destination_if_valid(analysis, destination_base, RVV_PHYREG_OFFSET_IN_GROUP),
+		page_destination
+			? rvv_commit_destination_if_valid(analysis, destination_base, RVV_PHYREG_OFFSET_IN_GROUP)
+			: NOP(),
 		SETL(RVV_PHYREG_OFFSET_IN_GROUP, DIV(VARL(RVV_ELEM_INDEX), VARL(RVV_EEW_ELEMENTS_PER_PHYREG))),
 		load_source1,
 		load_source2,
-		SETL(RVV_DST_PHYREG,
-			rvv_select_physical_register(destination_base, 8, RVV_PHYREG_OFFSET_IN_GROUP, analysis->bits)),
+		page_destination
+			? SETL(RVV_DST_PHYREG,
+				  rvv_select_physical_register(destination_base, 8, RVV_PHYREG_OFFSET_IN_GROUP, analysis->bits))
+			: NOP(),
 		rvv_set_eew_phyreg_geometry(RVV_EEW, RVV_EEW_ELEMENTS_PER_PHYREG,
 			RVV_PHYREG_OFFSET_IN_GROUP, RVV_EEW_PHYREG_END_ELEM, RVV_EEW_BIT_OFFSET),
 		SETL(RVV_PHYREG_SCRATCHPADS_VALID, UN(analysis->bits, 1)));
@@ -577,7 +603,12 @@ static RzILOpEffect *rvv_build_small_large_eew_phyreg_reload(RzAnalysis *analysi
  * Pseudocode: \ref rvv_equal_eew_initialization_pseudocode "equal-EEW initialization".
  */
 static RzILOpEffect *rvv_build_equal_eew_initialization(RzAnalysis *analysis,
-	int source1_base, int source2_base) {
+	RvvDestinationKind destination_kind, int destination_base, int source1_base, int source2_base) {
+	RzILOpEffect *initialize_destination = destination_kind == RVV_DESTINATION_MASK
+		// the mask destination is loaded once here and never paged
+		? SEQ2(SETL(RVV_MASK_EEW, UN(analysis->bits, 1)),
+			  SETL(RVV_DST_PHYREG, VARG(rvv_vreg_name(destination_base))))
+		: SETL(RVV_DST_PHYREG, UN(RVV_VLEN, 0));
 	RzILOpEffect *initialize_source1 = rvv_initialize_source_phyreg(source1_base, RVV_SRC1_PHYREG);
 	RzILOpEffect *initialize_source2 = rvv_initialize_source_phyreg(source2_base, RVV_SRC2_PHYREG);
 
@@ -603,7 +634,7 @@ static RzILOpEffect *rvv_build_equal_eew_initialization(RzAnalysis *analysis,
 		// the physical-register offset within the vector register group
 		SETL(RVV_PHYREG_OFFSET_IN_GROUP, UN(analysis->bits, 0)),
 		// the index of the current scratchpad destination in its group
-		SETL(RVV_DST_PHYREG, UN(RVV_VLEN, 0)),
+		initialize_destination,
 		initialize_source1,
 		initialize_source2);
 }
@@ -641,14 +672,19 @@ static RzILOpEffect *rvv_build_small_large_eew_initialization(RzAnalysis *analys
 		initialize_source2);
 }
 
+/* Bit _rvv_elem_index of the mask register named mask_register, as a
+ * VLEN-wide 0/1. A mask register holds VLEN >= VLMAX bits, so it is read
+ * straight from the global, never paged. */
+RzILOpBitVector *rvv_mask_bit(const char *mask_register) {
+	return LOGAND(SHIFTR0(VARG(mask_register), UNSIGNED(RVV_VLEN, VARL(RVV_ELEM_INDEX))),
+		rvv_elements_const(1));
+}
+
 static RzILOpEffect *rvv_mask_one_element_effect(bool masked, RzILOpEffect *lanewise_effect) {
 	if (!masked) {
 		return lanewise_effect;
 	}
-	RzILOpBool *mask_enabled = NON_ZERO(LOGAND(
-		SHIFTR0(VARG("v0"), UNSIGNED(RVV_VLEN, VARL(RVV_ELEM_INDEX))),
-		rvv_elements_const(1)));
-	return BRANCH(mask_enabled, lanewise_effect, NOP());
+	return BRANCH(NON_ZERO(rvv_mask_bit("v0")), lanewise_effect, NOP());
 }
 
 /**
@@ -716,9 +752,15 @@ RzILOpEffect *foreach_vec_element_lanewise(RzAnalysis *analysis,
 	RzILOpEffect *reload;
 	RzILOpEffect *body;
 	const char *destination_phyreg_index;
+	RzILOpEffect *final_commit = NULL;
+	if (layout->destination_kind == RVV_DESTINATION_MASK) {
+		rz_warn_if_fail(eew_info.equal_eews);
+		final_commit = SETG(rvv_vreg_name(destination_base), VARL(RVV_DST_PHYREG));
+	}
 	if (eew_info.equal_eews) {
-		initialize = rvv_build_equal_eew_initialization(analysis, source1_base, source2_base);
-		reload = rvv_build_equal_eew_phyreg_reload(analysis,
+		initialize = rvv_build_equal_eew_initialization(analysis, layout->destination_kind,
+			destination_base, source1_base, source2_base);
+		reload = rvv_build_equal_eew_phyreg_reload(analysis, layout->destination_kind,
 			destination_base, source1_base, source2_base);
 		body = rvv_build_equal_eew_body(analysis, effect_size,
 			layout->masked, reload, lanewise_effect);
@@ -749,7 +791,8 @@ RzILOpEffect *foreach_vec_element_lanewise(RzAnalysis *analysis,
 		// execute the main loop
 		execute,
 		// if the scratchpads are valid, commit the final residual destination value
-		rvv_commit_destination_if_valid(analysis, destination_base, destination_phyreg_index),
+		final_commit ? final_commit
+			     : rvv_commit_destination_if_valid(analysis, destination_base, destination_phyreg_index),
 		rvv_reset_vstart(analysis->bits));
 }
 
@@ -762,14 +805,16 @@ RzILOpEffect *foreach_vec_element_lanewise(RzAnalysis *analysis,
  * - Lanewise: vd[i] depends only on element i of each vector source, on the
  *   old vd[i], and on lane-invariant inputs (x registers, immediates, vxrm).
  *   Nothing is read or written at another index.
- * - vd is a register group of EEW = SEW * 2^destination_eew_shift, never a
- *   1-bit mask.
+ * - vd is a register group of EEW = SEW * 2^destination_eew_shift, or, via
+ *   rvv_lift_elementwise_to_mask(), a single mask register (bit i = element i).
  * - At most two vector sources. A scalar or immediate is embedded in value
  *   and its source slot is -1. The old vd[i] is readable from RVV_DST_PHYREG.
  * - Only elements vstart..vl-1 are written. Prestart and tail elements are
  *   undisturbed, and vstart is reset to 0.
- * - v0 is only a predicate: masked-off elements are undisturbed, vd != v0.
- *   v0 is never read as data.
+ * - If v0 is a predicate, masked-off elements are undisturbed and vd != v0.
+ *   v0 may instead be read as data at the current element through
+ *   rvv_mask_bit(); the layout is then unmasked, and the caller must reject
+ *   vd == v0 itself (vadc, vsbc, vmerge).
  * - At most two distinct EEWs, with shifts fixed at lift time relative to SEW.
  * - effect runs per active element, after the deposit. Locals persist across
  *   elements, but there is no hook before or after the loop.
@@ -788,4 +833,24 @@ RzILOpEffect *rvv_lift_elementwise(RzAnalysis *analysis, const RvvOperandLayout 
 		foreach_vec_element_lanewise(analysis, layout,
 			RVV_LANEWISE_EFFECT_ONE_ELEMENT, update),
 		NOP());
+}
+
+/**
+ * Like rvv_lift_elementwise(), but for the instructions that contract their
+ * SEW-wide inputs at element i to bit i of a single mask register (compares,
+ * vmadc, vmsbc). predicate is owned; layout is borrowed and its
+ * destination_kind is overridden to RVV_DESTINATION_MASK. Tail and masked-off
+ * bits are left undisturbed, which the agnostic policy allows.
+ */
+RzILOpEffect *rvv_lift_elementwise_to_mask(RzAnalysis *analysis, const RvvOperandLayout *layout,
+	RzILOpBool *predicate, RzILOpEffect *effect) {
+	RvvOperandLayout mask_layout = *layout;
+	mask_layout.destination_kind = RVV_DESTINATION_MASK;
+	mask_layout.destination_eew_shift = 0;
+	return rvv_lift_elementwise(analysis, &mask_layout, BOOL_TO_BV(predicate, RVV_VLEN), effect);
+}
+
+/* The current element of an equal-EEW operand held in scratchpad source. */
+RzILOpBitVector *rvv_binary_operand(const char *source) {
+	return rvv_elements_extract(source, VARL(RVV_EEW_BIT_OFFSET), RVV_EEW);
 }

@@ -11,10 +11,6 @@
 
 #include <rz_il/rz_il_opbuilder_begin.h>
 
-static RzILOpBitVector *rvv_binary_operand(const char *source) {
-	return rvv_elements_extract(source, VARL(RVV_EEW_BIT_OFFSET), RVV_EEW);
-}
-
 typedef RzILOpBool *(*RvvSaturationCondition)(RzILOpBitVector *source1,
 	RzILOpBitVector *source2, const char *width_varname);
 typedef RzILOpBitVector *(*RvvBinaryElementOp)(RzILOpBitVector *source1,
@@ -314,3 +310,62 @@ DEFINE_RVV_VX_ROUNDING_SATURATING_LIFTER(vsmul_vx, smul)
 
 DEFINE_RVV_LIFTER(vmv_v_x, rvv_lift_elementwise_splat(analysis, insn, rvv_x_element_operand(analysis, insn, 1, RVV_EEW)))
 DEFINE_RVV_LIFTER(vmv_v_i, rvv_lift_elementwise_splat(analysis, insn, rvv_simm5_element_operand(insn, 1, RVV_EEW)))
+
+/* vid.v vd[, v0.t]: vd[i] = i. There are no vector sources, so the layout has
+ * only a destination; it sits here for convenience. The XLEN-wide index is
+ * truncated to SEW by the deposit's field mask. */
+static RzILOpEffect *rvv_lift_vid(RzAnalysis *analysis, cs_insn *insn) {
+	cs_riscv *ri = &insn->detail->riscv;
+	return rvv_lift_elementwise_eew_equals_sew(analysis,
+		rvv_vreg_index(ri->operands[0].reg), -1, -1, rvv_has_mask_operand(ri, 1),
+		UNSIGNED(RVV_VLEN, VARL(RVV_ELEM_INDEX)), NULL);
+}
+
+DEFINE_RVV_LIFTER(vid_v, rvv_lift_vid(analysis, insn))
+
+/* vadc, vsbc and vmerge: vd, vs2, vs1/rs1/imm, v0. v0 is data (the carry,
+ * borrow or select bit), not a predicate, so every body element is active and
+ * the layout is unmasked. vd == v0 is reserved; vd is known at lift time, so
+ * the reserved form is rejected here rather than in rvv_layout_legal().
+ * A negative optional_vs1 means the second operand is embedded in result. */
+static RzILOpEffect *rvv_lift_v0_data_elementwise(RzAnalysis *analysis, cs_insn *insn,
+	int optional_vs1, RzILOpBitVector *result) {
+	cs_riscv *ri = &insn->detail->riscv;
+	int vd = rvv_vreg_index(ri->operands[0].reg);
+	if (vd == 0) {
+		rz_il_op_pure_free(result);
+		return NOP();
+	}
+	return rvv_lift_elementwise_eew_equals_sew(analysis, vd,
+		rvv_vreg_index(ri->operands[1].reg), optional_vs1, false, result, NULL);
+}
+
+typedef RzILOpBitVector *(*RvvV0DataElementOp)(RzILOpBitVector *a, RzILOpBitVector *b,
+	RzILOpBitVector *v0_bit);
+
+static RzILOpEffect *rvv_lift_vvm(RzAnalysis *analysis, cs_insn *insn, RvvV0DataElementOp op) {
+	return rvv_lift_v0_data_elementwise(analysis, insn,
+		rvv_vreg_index(insn->detail->riscv.operands[2].reg),
+		op(rvv_binary_operand(RVV_SRC1_PHYREG), rvv_binary_operand(RVV_SRC2_PHYREG), rvv_mask_bit("v0")));
+}
+
+static RzILOpEffect *rvv_lift_vxm(RzAnalysis *analysis, cs_insn *insn, RvvV0DataElementOp op) {
+	return rvv_lift_v0_data_elementwise(analysis, insn, -1,
+		op(rvv_binary_operand(RVV_SRC1_PHYREG), rvv_x_element_operand(analysis, insn, 2, RVV_EEW),
+			rvv_mask_bit("v0")));
+}
+
+static RzILOpEffect *rvv_lift_vim(RzAnalysis *analysis, cs_insn *insn, RvvV0DataElementOp op) {
+	return rvv_lift_v0_data_elementwise(analysis, insn, -1,
+		op(rvv_binary_operand(RVV_SRC1_PHYREG), rvv_simm5_element_operand(insn, 2, RVV_EEW),
+			rvv_mask_bit("v0")));
+}
+
+DEFINE_RVV_LIFTER(vadc_vvm, rvv_lift_vvm(analysis, insn, rvv_elements_adc))
+DEFINE_RVV_LIFTER(vadc_vxm, rvv_lift_vxm(analysis, insn, rvv_elements_adc))
+DEFINE_RVV_LIFTER(vadc_vim, rvv_lift_vim(analysis, insn, rvv_elements_adc))
+DEFINE_RVV_LIFTER(vsbc_vvm, rvv_lift_vvm(analysis, insn, rvv_elements_sbc))
+DEFINE_RVV_LIFTER(vsbc_vxm, rvv_lift_vxm(analysis, insn, rvv_elements_sbc))
+DEFINE_RVV_LIFTER(vmerge_vvm, rvv_lift_vvm(analysis, insn, rvv_elements_merge))
+DEFINE_RVV_LIFTER(vmerge_vxm, rvv_lift_vxm(analysis, insn, rvv_elements_merge))
+DEFINE_RVV_LIFTER(vmerge_vim, rvv_lift_vim(analysis, insn, rvv_elements_merge))
