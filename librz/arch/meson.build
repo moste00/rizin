@@ -308,7 +308,7 @@ arch_isa_sources = [
   'isa/riscv/il_v/riscv_il_v_integer_extend.c',
   'isa/riscv/il_v/riscv_il_v_whole_move.c',
   'isa/riscv/il_v/riscv_il_v_base.c',
-  'isa/riscv/il_v/riscv_il_v_elem_ops.c',
+  'isa/riscv/il_v/riscv_il_v_element_processor.c',
   'isa/riscv/il_v/riscv_il_lanewise.c',
   'isa/riscv/riscv_il_integer.c',
   'isa/riscv/riscv_il_m.c',

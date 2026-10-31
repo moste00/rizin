@@ -3,7 +3,7 @@
 
 #include "riscv_il_v.h"
 #include "riscv_il_v_base.h"
-#include "riscv_il_v_elem_ops.h"
+#include "riscv_il_v_element_processor.h"
 
 #include "analysis_private.h"
 #include "capstone.h"
@@ -54,9 +54,8 @@ static RzILOpEffect *rvv_lift_whole_move(RzAnalysis *analysis, cs_insn *insn, un
 	if (!is_valid_base_for_group(vd, log2_nregs) || !is_valid_base_for_group(vs2, log2_nregs)) {
 		return NOP();
 	}
-	RzILOpBitVector *width = CAST(RVV_VLEN, IL_FALSE, VARL(RVV_SEW));
-	RzILOpBitVector *value = rz_riscv_rvv_extract_element(RVV_VS2, rvv_chunk_offset(), DUP(width));
-	RzILOpEffect *update = SETL(RVV_DST, rz_riscv_rvv_deposit_element(RVV_DST, value, rvv_chunk_offset(), CAST(RVV_VLEN, IL_FALSE, VARL(RVV_SEW))));
+	RzILOpBitVector *value = rz_riscv_rvv_extract_element(RVV_VS2, rvv_chunk_offset(), RVV_SEW);
+	RzILOpEffect *update = SETL(RVV_DST, rz_riscv_rvv_deposit_element(RVV_DST, value, rvv_chunk_offset(), RVV_SEW));
 	RzILOpEffect *body = SEQ4(
 		SETL(RVV_LOCAL_LANE, SUB(VARL(RVV_I), VARL(RVV_CHUNK_BEGIN))),
 		SETL(RVV_BIT_OFFSET, MUL(CAST(RVV_VLEN, IL_FALSE, VARL(RVV_LOCAL_LANE)), CAST(RVV_VLEN, IL_FALSE, VARL(RVV_SEW)))),

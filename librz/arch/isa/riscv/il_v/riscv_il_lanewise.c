@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "riscv_il_lanewise.h"
-#include "riscv_il_v_elem_ops.h"
+#include "riscv_il_v_element_processor.h"
 
 #include "analysis_private.h"
 
