@@ -23,23 +23,16 @@ static RzILOpEffect *rvv_lift_integer_extend(RzAnalysis *analysis, cs_insn *insn
 						  : 3;
 
 	RvvOperandLayout layout = {
-		.xlen = analysis->bits,
 		.destination_base = vd,
 		.source1_base = vs2,
 		.source1_eew_shift = -shift,
 		.source2_base = -1,
 		.masked = masked,
 	};
-	RzILOpBool *legal = rvv_layout_legal(&layout);
 	RzILOpBitVector *source_element = rvv_elements_extract(RVV_SRC1_PHYREG,
 		VARL(RVV_SMALL_EEW_BIT_OFFSET), RVV_SMALL_EEW);
 	RzILOpBitVector *result = rvv_elements_extend(source_element, RVV_SMALL_EEW, sign_extend);
-	RzILOpEffect *update = SETL(RVV_DST_PHYREG,
-		rvv_elements_deposit(RVV_DST_PHYREG, result, VARL(RVV_LARGE_EEW_BIT_OFFSET), RVV_LARGE_EEW));
-	return BRANCH(legal,
-		foreach_vec_element_lanewise(analysis, &layout,
-			RVV_LANEWISE_EFFECT_ONE_ELEMENT, update),
-		NOP());
+	return rvv_lift_elementwise(analysis, &layout, result, NULL);
 }
 
 DEFINE_RVV_LIFTER(vzext_vf2, rvv_lift_integer_extend(analysis, insn, 2, false))

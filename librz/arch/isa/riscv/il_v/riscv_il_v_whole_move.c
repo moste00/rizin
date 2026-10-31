@@ -7,6 +7,7 @@
 
 #include "analysis_private.h"
 #include "capstone.h"
+#include "../riscv_il_base.h"
 
 #include <rz_il/rz_il_opbuilder_begin.h>
 
@@ -58,12 +59,12 @@ static RzILOpEffect *rvv_lift_whole_move(RzAnalysis *analysis, cs_insn *insn, un
 	RzILOpEffect *update = SETL(RVV_DST, rvv_elements_deposit(RVV_DST, value, rvv_chunk_offset(), RVV_SEW));
 	RzILOpEffect *body = SEQ4(
 		SETL(RVV_LOCAL_LANE, SUB(VARL(RVV_I), VARL(RVV_CHUNK_BEGIN))),
-		SETL(RVV_BIT_OFFSET, MUL(CAST(RVV_VLEN, IL_FALSE, VARL(RVV_LOCAL_LANE)), CAST(RVV_VLEN, IL_FALSE, VARL(RVV_SEW)))),
+		SETL(RVV_BIT_OFFSET, MUL(UNSIGNED(RVV_VLEN, VARL(RVV_LOCAL_LANE)), rvv_elements_width(RVV_SEW))),
 		update,
-		SETL(RVV_I, ADD(VARL(RVV_I), UN(analysis->bits, 1))));
+		riscv_il_increment_local(RVV_I, analysis->bits));
 	RzILOpEffect *execute = SEQN(13,
 		SETL(RVV_SEW, rvv_sew_xlen(analysis->bits)),
-		SETL(RVV_ELEMENTS, DIV(UN(analysis->bits, RVV_VLEN), VARL(RVV_SEW))),
+		SETL(RVV_ELEMENTS, rvv_elements_per_register(RVV_SEW, analysis->bits)),
 		SETL(RVV_EVL, MUL(UN(analysis->bits, nregs), VARL(RVV_ELEMENTS))),
 		SETL(RVV_CHUNK, DIV(VARG("vstart"), VARL(RVV_ELEMENTS))),
 		SETL(RVV_CHUNK_BEGIN, MUL(VARL(RVV_CHUNK), VARL(RVV_ELEMENTS))),
@@ -75,11 +76,11 @@ static RzILOpEffect *rvv_lift_whole_move(RzAnalysis *analysis, cs_insn *insn, un
 		BRANCH(ULT(VARG("vstart"), VARL(RVV_EVL)),
 			rvv_commit_physical_register(vd, nregs, RVV_CHUNK, RVV_DST, analysis->bits), NOP()),
 		rvv_copy_remaining_whole_registers(vd, vs2, nregs, analysis->bits),
-		SETG("vstart", UN(analysis->bits, 0)));
+		rvv_reset_vstart(analysis->bits));
 	/* At vstart=0 this is a vtype-independent whole-register copy.  A nonzero
 	 * vstart selects one partial SEW chunk; all later physical registers copy whole. */
 	return BRANCH(IS_ZERO(VARG("vstart")),
-		SEQ2(rvv_copy_whole_registers(vd, vs2, nregs), SETG("vstart", UN(analysis->bits, 0))),
+		SEQ2(rvv_copy_whole_registers(vd, vs2, nregs), rvv_reset_vstart(analysis->bits)),
 		execute);
 }
 

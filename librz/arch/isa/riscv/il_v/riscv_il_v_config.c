@@ -13,11 +13,11 @@
 static const char *const RVV_CANDIDATE_VLMAX = "_rvv_candidate_vlmax";
 
 static RzILOpBitVector *rvv_vlmax(ut32 xlen, RzILOpBitVector *vtype) {
-	RzILOpBitVector *lmul = CAST(3, IL_FALSE, DUP(vtype));
+	RzILOpBitVector *lmul = rvv_vtype_vlmul(DUP(vtype));
 	RzILOpBitVector *base = ITE(EQ(DUP(lmul), UN(3, 1)), UN(xlen, 128),
 		ITE(EQ(DUP(lmul), UN(3, 2)), UN(xlen, 256), ITE(EQ(DUP(lmul), UN(3, 3)), UN(xlen, 512), ITE(EQ(DUP(lmul), UN(3, 5)), UN(xlen, 8), ITE(EQ(DUP(lmul), UN(3, 6)), UN(xlen, 16), ITE(EQ(lmul, UN(3, 7)), UN(xlen, 32), UN(xlen, 64)))))));
-	RzILOpBitVector *vsew = CAST(3, IL_FALSE, SHIFTR0(vtype, UN(xlen, 3)));
-	return SHIFTR0(base, CAST(xlen, IL_FALSE, vsew));
+	RzILOpBitVector *vsew = rvv_vtype_vsew(vtype, xlen);
+	return SHIFTR0(base, UNSIGNED(xlen, vsew));
 }
 
 static RzILOpEffect *rvv_set_config(RzAnalysis *analysis, uint32_t rd,
@@ -27,7 +27,7 @@ static RzILOpEffect *rvv_set_config(RzAnalysis *analysis, uint32_t rd,
 		for (unsigned enc = 0; enc < 8; enc++) {
 			RvvLmulExponent lmul = rvv_lmul_exp(enc);
 			if (lmul.valid && (int)sewlog <= lmul.value + 3) {
-				legal_combinations = rvv_or(legal_combinations, AND(EQ(CAST(3, IL_FALSE, SHIFTR0(DUP(vtype), UN(analysis->bits, 3))), UN(3, sewlog)), EQ(CAST(3, IL_FALSE, DUP(vtype)), UN(3, enc))));
+				legal_combinations = rvv_or(legal_combinations, AND(EQ(rvv_vtype_vsew(DUP(vtype), analysis->bits), UN(3, sewlog)), EQ(rvv_vtype_vlmul(DUP(vtype)), UN(3, enc))));
 			}
 		}
 	}
@@ -43,7 +43,7 @@ static RzILOpEffect *rvv_set_config(RzAnalysis *analysis, uint32_t rd,
 		BRANCH(legal,
 			SEQ3(riscv_il_set_reg(rd, DUP(vl)), SETG("vl", vl), SETG("vtype", vtype)),
 			SEQ3(riscv_il_set_reg(rd, UN(analysis->bits, 0)), SETG("vl", UN(analysis->bits, 0)), SETG("vtype", vill))),
-		SETG("vstart", UN(analysis->bits, 0)));
+		rvv_reset_vstart(analysis->bits));
 }
 
 static RzILOpEffect *rvv_lift_config_register_avl(RzAnalysis *analysis, cs_insn *insn, bool register_vtype) {

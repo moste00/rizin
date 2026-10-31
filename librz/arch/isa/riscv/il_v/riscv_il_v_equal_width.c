@@ -17,15 +17,19 @@ static RzILOpBitVector *rvv_binary_operand(const char *source) {
 
 typedef RzILOpBool *(*RvvSaturationCondition)(RzILOpBitVector *source1,
 	RzILOpBitVector *source2, const char *width_varname);
-typedef RzILOpBitVector *(*RvvSaturatingValue)(RzILOpBitVector *source1,
+typedef RzILOpBitVector *(*RvvBinaryElementOp)(RzILOpBitVector *source1,
 	RzILOpBitVector *source2, const char *width_varname);
+typedef RzILOpBitVector *(*RvvMacElementOp)(RzILOpBitVector *source1,
+	RzILOpBitVector *source2, RzILOpBitVector *old_destination);
+typedef RzILOpBitVector *(*RvvImmediateOperand)(cs_insn *insn,
+	unsigned operand_index, const char *width_varname);
 /* Only vsmul rounds, so only it is handed a vxrm tree. */
 typedef RzILOpBitVector *(*RvvRoundingSaturatingValue)(RzILOpBitVector *source1,
 	RzILOpBitVector *source2, const char *width_varname, RzILOpBitVector *vxrm);
 
 /* Exactly one of saturating_value and rounding_saturating_value is non-NULL. */
 static RvvSaturatingResult rvv_binary_saturating(RzAnalysis *analysis,
-	RvvSaturationCondition saturation_condition, RvvSaturatingValue saturating_value,
+	RvvSaturationCondition saturation_condition, RvvBinaryElementOp saturating_value,
 	RvvRoundingSaturatingValue rounding_saturating_value,
 	RzILOpBitVector *source1, RzILOpBitVector *source2, const char *width_varname) {
 	RzILOpBool *saturated = saturation_condition(DUP(source1), DUP(source2), width_varname);
@@ -52,22 +56,12 @@ static RzILOpEffect *rvv_lift_elementwise_eew_equals_sew(RzAnalysis *analysis,
 	int vd, int vs2, int optional_vs1, bool masked,
 	RzILOpBitVector *result, RzILOpEffect *effect) {
 	RvvOperandLayout layout = {
-		.xlen = analysis->bits,
 		.destination_base = vd,
 		.source1_base = vs2,
 		.source2_base = optional_vs1,
 		.masked = masked,
 	};
-	RzILOpBool *legal = rvv_layout_legal(&layout);
-	RzILOpEffect *update = SETL(RVV_DST_PHYREG,
-		rvv_elements_deposit(RVV_DST_PHYREG, result, VARL(RVV_EEW_BIT_OFFSET), RVV_EEW));
-	if (effect) {
-		update = SEQ2(update, effect);
-	}
-	return BRANCH(legal,
-		foreach_vec_element_lanewise(analysis, &layout,
-			RVV_LANEWISE_EFFECT_ONE_ELEMENT, update),
-		NOP());
+	return rvv_lift_elementwise(analysis, &layout, result, effect);
 }
 
 static RzILOpEffect *rvv_lift_vv_elementwise_eew_equals_sew(RzAnalysis *analysis, cs_insn *insn,
@@ -80,23 +74,15 @@ static RzILOpEffect *rvv_lift_vv_elementwise_eew_equals_sew(RzAnalysis *analysis
 		rvv_has_mask_operand(ri, 3), result, effect);
 }
 
-/* Ordinary .vx forms use vd, vs2, rs1. MAC forms use vd, rs1, vs2,
+/* .vx and .vi forms: one vector source, plus a scalar or immediate embedded in
+ * result. Ordinary forms use vd, vs2, rs1/imm. MAC forms use vd, rs1, vs2,
  * hence vector_operand is explicit rather than assumed to be operand 1. */
-static RzILOpEffect *rvv_lift_vx_elementwise_eew_equals_sew(RzAnalysis *analysis, cs_insn *insn,
+static RzILOpEffect *rvv_lift_vx_vi_elementwise_eew_equals_sew(RzAnalysis *analysis, cs_insn *insn,
 	unsigned vector_operand, RzILOpBitVector *result, RzILOpEffect *effect) {
 	cs_riscv *ri = &insn->detail->riscv;
 	return rvv_lift_elementwise_eew_equals_sew(analysis,
 		rvv_vreg_index(ri->operands[0].reg),
 		rvv_vreg_index(ri->operands[vector_operand].reg), -1,
-		rvv_has_mask_operand(ri, 3), result, effect);
-}
-
-static RzILOpEffect *rvv_lift_vi_elementwise_eew_equals_sew(RzAnalysis *analysis, cs_insn *insn,
-	RzILOpBitVector *result, RzILOpEffect *effect) {
-	cs_riscv *ri = &insn->detail->riscv;
-	return rvv_lift_elementwise_eew_equals_sew(analysis,
-		rvv_vreg_index(ri->operands[0].reg),
-		rvv_vreg_index(ri->operands[1].reg), -1,
 		rvv_has_mask_operand(ri, 3), result, effect);
 }
 
@@ -108,7 +94,7 @@ static RzILOpEffect *rvv_lift_elementwise_splat(RzAnalysis *analysis, cs_insn *i
 }
 
 static RzILOpEffect *rvv_lift_vv_saturating(RzAnalysis *analysis, cs_insn *insn,
-	RvvSaturationCondition saturation_condition, RvvSaturatingValue saturating_value,
+	RvvSaturationCondition saturation_condition, RvvBinaryElementOp saturating_value,
 	RvvRoundingSaturatingValue rounding_saturating_value) {
 	RvvSaturatingResult result = rvv_binary_saturating(analysis,
 		saturation_condition, saturating_value, rounding_saturating_value,
@@ -119,83 +105,136 @@ static RzILOpEffect *rvv_lift_vv_saturating(RzAnalysis *analysis, cs_insn *insn,
 }
 
 static RzILOpEffect *rvv_lift_vx_saturating(RzAnalysis *analysis, cs_insn *insn,
-	RvvSaturationCondition saturation_condition, RvvSaturatingValue saturating_value,
+	RvvSaturationCondition saturation_condition, RvvBinaryElementOp saturating_value,
 	RvvRoundingSaturatingValue rounding_saturating_value) {
 	RvvSaturatingResult result = rvv_binary_saturating(analysis,
 		saturation_condition, saturating_value, rounding_saturating_value,
 		rvv_binary_operand(RVV_SRC1_PHYREG),
 		rvv_x_element_operand(analysis, insn, 2, RVV_EEW),
 		RVV_EEW);
-	return rvv_lift_vx_elementwise_eew_equals_sew(analysis, insn, 1,
+	return rvv_lift_vx_vi_elementwise_eew_equals_sew(analysis, insn, 1,
 		result.value, result.set_vxsat);
 }
 
 static RzILOpEffect *rvv_lift_vi_saturating(RzAnalysis *analysis, cs_insn *insn,
-	RvvSaturationCondition saturation_condition, RvvSaturatingValue saturating_value) {
+	RvvSaturationCondition saturation_condition, RvvBinaryElementOp saturating_value) {
 	RvvSaturatingResult result = rvv_binary_saturating(analysis,
 		saturation_condition, saturating_value, NULL,
 		rvv_binary_operand(RVV_SRC1_PHYREG),
 		rvv_simm5_element_operand(insn, 2, RVV_EEW),
 		RVV_EEW);
-	return rvv_lift_vi_elementwise_eew_equals_sew(analysis, insn,
+	return rvv_lift_vx_vi_elementwise_eew_equals_sew(analysis, insn, 1,
 		result.value, result.set_vxsat);
 }
 
-#define RVV_BINARY_VALUE(operation_name, source1, source2) \
-	rvv_elements_##operation_name(source1, source2, RVV_EEW)
+static RzILOpEffect *rvv_lift_vv_binary(RzAnalysis *analysis, cs_insn *insn, RvvBinaryElementOp op) {
+	return rvv_lift_vv_elementwise_eew_equals_sew(analysis, insn,
+		op(rvv_binary_operand(RVV_SRC1_PHYREG), rvv_binary_operand(RVV_SRC2_PHYREG), RVV_EEW), NULL);
+}
+
+static RzILOpEffect *rvv_lift_vx_binary(RzAnalysis *analysis, cs_insn *insn, RvvBinaryElementOp op) {
+	return rvv_lift_vx_vi_elementwise_eew_equals_sew(analysis, insn, 1,
+		op(rvv_binary_operand(RVV_SRC1_PHYREG), rvv_x_element_operand(analysis, insn, 2, RVV_EEW), RVV_EEW), NULL);
+}
+
+static RzILOpEffect *rvv_lift_vi_binary(RzAnalysis *analysis, cs_insn *insn, RvvBinaryElementOp op,
+	RvvImmediateOperand immediate_operand) {
+	return rvv_lift_vx_vi_elementwise_eew_equals_sew(analysis, insn, 1,
+		op(rvv_binary_operand(RVV_SRC1_PHYREG), immediate_operand(insn, 2, RVV_EEW), RVV_EEW), NULL);
+}
+
+static RzILOpEffect *rvv_lift_vv_mac(RzAnalysis *analysis, cs_insn *insn, RvvMacElementOp op) {
+	return rvv_lift_vv_elementwise_eew_equals_sew(analysis, insn,
+		op(rvv_binary_operand(RVV_SRC1_PHYREG), rvv_binary_operand(RVV_SRC2_PHYREG),
+			rvv_binary_operand(RVV_DST_PHYREG)),
+		NULL);
+}
+
+/* MAC .vx forms are vd, rs1, vs2: the scalar is operand 1, the vector operand 2. */
+static RzILOpEffect *rvv_lift_vx_mac(RzAnalysis *analysis, cs_insn *insn, RvvMacElementOp op) {
+	return rvv_lift_vx_vi_elementwise_eew_equals_sew(analysis, insn, 2,
+		op(rvv_x_element_operand(analysis, insn, 1, RVV_EEW), rvv_binary_operand(RVV_SRC1_PHYREG),
+			rvv_binary_operand(RVV_DST_PHYREG)),
+		NULL);
+}
+
+static RzILOpEffect *rvv_lift_vv_average(RzAnalysis *analysis, cs_insn *insn, bool subtract, bool sign) {
+	return rvv_lift_vv_elementwise_eew_equals_sew(analysis, insn,
+		rvv_elements_average(rvv_binary_operand(RVV_SRC1_PHYREG), rvv_binary_operand(RVV_SRC2_PHYREG),
+			RVV_EEW, subtract, sign, rvv_vxrm(analysis)),
+		NULL);
+}
+
+static RzILOpEffect *rvv_lift_vx_average(RzAnalysis *analysis, cs_insn *insn, bool subtract, bool sign) {
+	return rvv_lift_vx_vi_elementwise_eew_equals_sew(analysis, insn, 1,
+		rvv_elements_average(rvv_binary_operand(RVV_SRC1_PHYREG), rvv_x_element_operand(analysis, insn, 2, RVV_EEW),
+			RVV_EEW, subtract, sign, rvv_vxrm(analysis)),
+		NULL);
+}
+
+static RzILOpEffect *rvv_lift_vv_scaling_shift(RzAnalysis *analysis, cs_insn *insn, bool arithmetic) {
+	return rvv_lift_vv_elementwise_eew_equals_sew(analysis, insn,
+		rvv_elements_scaling_shift(rvv_binary_operand(RVV_SRC1_PHYREG), rvv_binary_operand(RVV_SRC2_PHYREG),
+			RVV_EEW, arithmetic, rvv_vxrm(analysis)),
+		NULL);
+}
+
+static RzILOpEffect *rvv_lift_vx_scaling_shift(RzAnalysis *analysis, cs_insn *insn, bool arithmetic) {
+	return rvv_lift_vx_vi_elementwise_eew_equals_sew(analysis, insn, 1,
+		rvv_elements_scaling_shift(rvv_binary_operand(RVV_SRC1_PHYREG), rvv_x_element_operand(analysis, insn, 2, RVV_EEW),
+			RVV_EEW, arithmetic, rvv_vxrm(analysis)),
+		NULL);
+}
+
+static RzILOpEffect *rvv_lift_vi_scaling_shift(RzAnalysis *analysis, cs_insn *insn, bool arithmetic) {
+	return rvv_lift_vx_vi_elementwise_eew_equals_sew(analysis, insn, 1,
+		rvv_elements_scaling_shift(rvv_binary_operand(RVV_SRC1_PHYREG), rvv_uimm5_element_operand(insn, 2, RVV_EEW),
+			RVV_EEW, arithmetic, rvv_vxrm(analysis)),
+		NULL);
+}
 
 #define DEFINE_RVV_VV_BINARY_LIFTER(lifter_name, operation_name) \
-	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vv_elementwise_eew_equals_sew(analysis, insn, RVV_BINARY_VALUE(operation_name, rvv_binary_operand(RVV_SRC1_PHYREG), rvv_binary_operand(RVV_SRC2_PHYREG)), NULL))
-
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vv_binary(analysis, insn, rvv_elements_##operation_name))
 #define DEFINE_RVV_VX_BINARY_LIFTER(lifter_name, operation_name) \
-	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vx_elementwise_eew_equals_sew(analysis, insn, 1, RVV_BINARY_VALUE(operation_name, rvv_binary_operand(RVV_SRC1_PHYREG), rvv_x_element_operand(analysis, insn, 2, RVV_EEW)), NULL))
-
-#define DEFINE_RVV_VI_BINARY_LIFTER(lifter_name, operation_name, immediate_builder) \
-	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vi_elementwise_eew_equals_sew(analysis, insn, RVV_BINARY_VALUE(operation_name, rvv_binary_operand(RVV_SRC1_PHYREG), immediate_builder(insn, 2, RVV_EEW)), NULL))
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vx_binary(analysis, insn, rvv_elements_##operation_name))
+#define DEFINE_RVV_VI_BINARY_LIFTER(lifter_name, operation_name, immediate_operand) \
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vi_binary(analysis, insn, rvv_elements_##operation_name, immediate_operand))
 
 #define DEFINE_RVV_VV_SATURATING_LIFTER(lifter_name, operation_name) \
 	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vv_saturating(analysis, insn, rvv_elements_##operation_name##_saturates, rvv_elements_##operation_name, NULL))
-
 #define DEFINE_RVV_VX_SATURATING_LIFTER(lifter_name, operation_name) \
 	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vx_saturating(analysis, insn, rvv_elements_##operation_name##_saturates, rvv_elements_##operation_name, NULL))
-
+#define DEFINE_RVV_VI_SATURATING_LIFTER(lifter_name, operation_name) \
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vi_saturating(analysis, insn, rvv_elements_##operation_name##_saturates, rvv_elements_##operation_name))
 #define DEFINE_RVV_VV_ROUNDING_SATURATING_LIFTER(lifter_name, operation_name) \
 	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vv_saturating(analysis, insn, rvv_elements_##operation_name##_saturates, NULL, rvv_elements_##operation_name))
-
 #define DEFINE_RVV_VX_ROUNDING_SATURATING_LIFTER(lifter_name, operation_name) \
 	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vx_saturating(analysis, insn, rvv_elements_##operation_name##_saturates, NULL, rvv_elements_##operation_name))
 
-#define DEFINE_RVV_VI_SATURATING_LIFTER(lifter_name, operation_name) \
-	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vi_saturating(analysis, insn, rvv_elements_##operation_name##_saturates, rvv_elements_##operation_name))
-
 #define DEFINE_RVV_VV_MAC_LIFTER(lifter_name, operation_name) \
-	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vv_elementwise_eew_equals_sew(analysis, insn, rvv_elements_##operation_name(rvv_binary_operand(RVV_SRC1_PHYREG), rvv_binary_operand(RVV_SRC2_PHYREG), rvv_binary_operand(RVV_DST_PHYREG)), NULL))
-
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vv_mac(analysis, insn, rvv_elements_##operation_name))
 #define DEFINE_RVV_VX_MAC_LIFTER(lifter_name, operation_name) \
-	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vx_elementwise_eew_equals_sew(analysis, insn, 2, rvv_elements_##operation_name(rvv_x_element_operand(analysis, insn, 1, RVV_EEW), rvv_binary_operand(RVV_SRC1_PHYREG), rvv_binary_operand(RVV_DST_PHYREG)), NULL))
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vx_mac(analysis, insn, rvv_elements_##operation_name))
 
 #define DEFINE_RVV_VV_AVERAGE_LIFTER(lifter_name, subtract, sign) \
-	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vv_elementwise_eew_equals_sew(analysis, insn, rvv_elements_average(rvv_binary_operand(RVV_SRC1_PHYREG), rvv_binary_operand(RVV_SRC2_PHYREG), RVV_EEW, subtract, sign, rvv_vxrm(analysis)), NULL))
-
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vv_average(analysis, insn, subtract, sign))
 #define DEFINE_RVV_VX_AVERAGE_LIFTER(lifter_name, subtract, sign) \
-	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vx_elementwise_eew_equals_sew(analysis, insn, 1, rvv_elements_average(rvv_binary_operand(RVV_SRC1_PHYREG), rvv_x_element_operand(analysis, insn, 2, RVV_EEW), RVV_EEW, subtract, sign, rvv_vxrm(analysis)), NULL))
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vx_average(analysis, insn, subtract, sign))
 
 #define DEFINE_RVV_VV_SCALING_SHIFT_LIFTER(lifter_name, arithmetic) \
-	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vv_elementwise_eew_equals_sew(analysis, insn, rvv_elements_scaling_shift(rvv_binary_operand(RVV_SRC1_PHYREG), rvv_binary_operand(RVV_SRC2_PHYREG), RVV_EEW, arithmetic, rvv_vxrm(analysis)), NULL))
-
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vv_scaling_shift(analysis, insn, arithmetic))
 #define DEFINE_RVV_VX_SCALING_SHIFT_LIFTER(lifter_name, arithmetic) \
-	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vx_elementwise_eew_equals_sew(analysis, insn, 1, rvv_elements_scaling_shift(rvv_binary_operand(RVV_SRC1_PHYREG), rvv_x_element_operand(analysis, insn, 2, RVV_EEW), RVV_EEW, arithmetic, rvv_vxrm(analysis)), NULL))
-
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vx_scaling_shift(analysis, insn, arithmetic))
 #define DEFINE_RVV_VI_SCALING_SHIFT_LIFTER(lifter_name, arithmetic) \
-	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vi_elementwise_eew_equals_sew(analysis, insn, rvv_elements_scaling_shift(rvv_binary_operand(RVV_SRC1_PHYREG), rvv_uimm5_element_operand(insn, 2, RVV_EEW), RVV_EEW, arithmetic, rvv_vxrm(analysis)), NULL))
+	DEFINE_RVV_LIFTER(lifter_name, rvv_lift_vi_scaling_shift(analysis, insn, arithmetic))
 
 DEFINE_RVV_VV_BINARY_LIFTER(vadd_vv, add)
 DEFINE_RVV_VX_BINARY_LIFTER(vadd_vx, add)
 DEFINE_RVV_VI_BINARY_LIFTER(vadd_vi, add, rvv_simm5_element_operand)
 DEFINE_RVV_VV_BINARY_LIFTER(vsub_vv, sub)
 DEFINE_RVV_VX_BINARY_LIFTER(vsub_vx, sub)
-DEFINE_RVV_LIFTER(vrsub_vx, rvv_lift_vx_elementwise_eew_equals_sew(analysis, insn, 1, RVV_BINARY_VALUE(sub, rvv_x_element_operand(analysis, insn, 2, RVV_EEW), rvv_binary_operand(RVV_SRC1_PHYREG)), NULL))
-DEFINE_RVV_LIFTER(vrsub_vi, rvv_lift_vi_elementwise_eew_equals_sew(analysis, insn, RVV_BINARY_VALUE(sub, rvv_simm5_element_operand(insn, 2, RVV_EEW), rvv_binary_operand(RVV_SRC1_PHYREG)), NULL))
+DEFINE_RVV_VX_BINARY_LIFTER(vrsub_vx, rsub)
+DEFINE_RVV_VI_BINARY_LIFTER(vrsub_vi, rsub, rvv_simm5_element_operand)
 DEFINE_RVV_VV_BINARY_LIFTER(vand_vv, and)
 DEFINE_RVV_VX_BINARY_LIFTER(vand_vx, and)
 DEFINE_RVV_VI_BINARY_LIFTER(vand_vi, and, rvv_simm5_element_operand)

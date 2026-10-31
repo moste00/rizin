@@ -17,7 +17,7 @@ static const char *const RVV_SEW = "_rvv_sew";
 /* Both moves touch only element 0 of a single register, so LMUL and register
  * grouping are ignored; only vtype itself has to be valid. */
 static RzILOpBool *rvv_scalar_move_legal(ut32 xlen) {
-	return AND(INV(MSB(VARG("vtype"))), ULT(rvv_vsew(xlen), UN(3, 4)));
+	return rvv_vtype_valid(xlen);
 }
 
 /* x[rd] = vs2[0], sign-extended from SEW to XLEN, or truncated to XLEN when
@@ -33,8 +33,8 @@ static RzILOpEffect *rvv_lift_vmv_x_s(RzAnalysis *analysis, cs_insn *insn) {
 	return BRANCH(rvv_scalar_move_legal(analysis->bits),
 		SEQ3(
 			SETL(RVV_SEW, rvv_sew_xlen(analysis->bits)),
-			riscv_il_set_reg(ri->operands[0].reg, CAST(analysis->bits, IL_FALSE, element)),
-			SETG("vstart", UN(analysis->bits, 0))),
+			riscv_il_set_reg(ri->operands[0].reg, UNSIGNED(analysis->bits, element)),
+			rvv_reset_vstart(analysis->bits)),
 		NOP());
 }
 
@@ -48,7 +48,7 @@ static RzILOpEffect *rvv_lift_vmv_s_x(RzAnalysis *analysis, cs_insn *insn) {
 		return NULL;
 	}
 	RzILOpBitVector *scalar = riscv_il_get_reg(analysis->bits, ri->operands[1].reg);
-	scalar = CAST(RVV_VLEN, MSB(DUP(scalar)), scalar);
+	scalar = SIGNED(RVV_VLEN, scalar);
 	RzILOpEffect *write = SEQ2(
 		SETL(RVV_DST, VARG(rvv_vreg_name(vd))),
 		SETG(rvv_vreg_name(vd),
@@ -57,7 +57,7 @@ static RzILOpEffect *rvv_lift_vmv_s_x(RzAnalysis *analysis, cs_insn *insn) {
 		SEQ3(
 			SETL(RVV_SEW, rvv_sew_xlen(analysis->bits)),
 			BRANCH(ULT(VARG("vstart"), VARG("vl")), write, NOP()),
-			SETG("vstart", UN(analysis->bits, 0))),
+			rvv_reset_vstart(analysis->bits)),
 		NOP());
 }
 
