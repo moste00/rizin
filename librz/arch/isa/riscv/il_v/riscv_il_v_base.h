@@ -22,6 +22,16 @@ typedef enum {
 	RVV_OPERAND_SRC2,
 } RvvOperandRole;
 
+/* How the destination is laid out and written back. */
+typedef enum {
+	/* A register group of EEW = SEW * 2^destination_eew_shift, paged with the sources. */
+	RVV_DESTINATION_GROUP = 0,
+	/* One mask register, bit i = element i (VLEN >= VLMAX, so it never pages):
+	 * loaded once, one bit deposited per element, written back once.
+	 * destination_eew_shift is unused and must be 0. */
+	RVV_DESTINATION_MASK,
+} RvvDestinationKind;
+
 typedef struct {
 	int destination_base;
 	int destination_eew_shift;
@@ -30,7 +40,7 @@ typedef struct {
 	int source2_base;
 	int source2_eew_shift;
 	bool masked;
-	bool mask_result;
+	RvvDestinationKind destination_kind;
 } RvvOperandLayout;
 
 int rvv_vreg_index(uint32_t reg);
