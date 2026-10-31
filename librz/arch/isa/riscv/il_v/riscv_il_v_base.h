@@ -57,6 +57,7 @@ bool is_valid_base_for_group(int base, int exp);
 int rvv_layout_shift(const RvvOperandLayout *layout, RvvOperandRole role);
 int rvv_layout_min_shift(const RvvOperandLayout *layout);
 int rvv_layout_max_shift(const RvvOperandLayout *layout);
+RzILOpBool *rvv_group_excludes_register(int group_base, int reg);
 RzILOpBool *rvv_layout_legal(const RvvOperandLayout *layout, ut32 xlen);
 RzILOpBitVector *rvv_sew_xlen(ut32 xlen);
 RzILOpBitVector *rvv_eew_for_shift(ut32 xlen, int eew_shift);

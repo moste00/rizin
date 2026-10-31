@@ -323,6 +323,28 @@ static RzILOpEffect *rvv_lift_vid(RzAnalysis *analysis, cs_insn *insn) {
 
 DEFINE_RVV_LIFTER(vid_v, rvv_lift_vid(analysis, insn))
 
+static const char *const RVV_IOTA_COUNT = "_rvv_iota_count";
+
+/* viota.m vd, vs2[, v0.t]: vd[i] = number of set bits of vs2 at active
+ * indices below i. Like vid.v the layout has only a destination; the running
+ * count is a local that the per-element effect, which the engine runs only for
+ * active elements, advances after the deposit. Initializing it before the
+ * legality branch is harmless, as it is not architectural state. vstart must
+ * be 0, and vd's group may not contain vs2 (which depends on LMUL); overlap
+ * with v0 when masked is rejected by rvv_layout_legal(). */
+static RzILOpEffect *rvv_lift_viota(RzAnalysis *analysis, cs_insn *insn) {
+	cs_riscv *ri = &insn->detail->riscv;
+	int vd = rvv_vreg_index(ri->operands[0].reg);
+	int vs2 = rvv_vreg_index(ri->operands[1].reg);
+	RzILOpEffect *count = SETL(RVV_IOTA_COUNT, ADD(VARL(RVV_IOTA_COUNT), UNSIGNED(analysis->bits, rvv_mask_bit(rvv_vreg_name(vs2)))));
+	RzILOpEffect *body = rvv_lift_elementwise_eew_equals_sew(analysis, vd, -1, -1,
+		rvv_has_mask_operand(ri, 2), UNSIGNED(RVV_VLEN, VARL(RVV_IOTA_COUNT)), count);
+	return SEQ2(SETL(RVV_IOTA_COUNT, UN(analysis->bits, 0)),
+		BRANCH(AND(IS_ZERO(VARG("vstart")), rvv_group_excludes_register(vd, vs2)), body, NOP()));
+}
+
+DEFINE_RVV_LIFTER(viota_m, rvv_lift_viota(analysis, insn))
+
 /* vadc, vsbc and vmerge: vd, vs2, vs1/rs1/imm, v0. v0 is data (the carry,
  * borrow or select bit), not a predicate, so every body element is active and
  * the layout is unmasked. vd == v0 is reserved; vd is known at lift time, so
