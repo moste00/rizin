@@ -3,7 +3,7 @@
 
 #include "riscv_il_v.h"
 #include "riscv_il_v_base.h"
-#include "riscv_il_v_elem_ops.h"
+#include "riscv_il_v_element_processor.h"
 #include "riscv_il_lanewise.h"
 
 #include "analysis_private.h"
@@ -31,15 +31,11 @@ static RzILOpEffect *rvv_lift_integer_extend(RzAnalysis *analysis, cs_insn *insn
 		.masked = masked,
 	};
 	RzILOpBool *legal = rvv_layout_legal(&layout);
-	RzILOpBitVector *src_width = CAST(RVV_VLEN, IL_FALSE, VARL(RVV_SMALL_EEW));
 	RzILOpBitVector *source_element = rz_riscv_rvv_extract_element(RVV_SRC1_PHYREG,
-		VARL(RVV_SMALL_EEW_BIT_OFFSET), sign_extend ? DUP(src_width) : src_width);
-	RzILOpBitVector *result = sign_extend
-		? rz_riscv_rvv_element_sign_extend(source_element, src_width)
-		: source_element;
+		VARL(RVV_SMALL_EEW_BIT_OFFSET), RVV_SMALL_EEW);
+	RzILOpBitVector *result = rz_riscv_rvv_element_extend(source_element, RVV_SMALL_EEW, sign_extend);
 	RzILOpEffect *update = SETL(RVV_DST_PHYREG,
-		rz_riscv_rvv_deposit_element(RVV_DST_PHYREG, result, VARL(RVV_LARGE_EEW_BIT_OFFSET),
-			CAST(RVV_VLEN, IL_FALSE, VARL(RVV_LARGE_EEW))));
+		rz_riscv_rvv_deposit_element(RVV_DST_PHYREG, result, VARL(RVV_LARGE_EEW_BIT_OFFSET), RVV_LARGE_EEW));
 	return BRANCH(legal,
 		foreach_vec_element_lanewise(analysis, &layout,
 			RVV_LANEWISE_EFFECT_ONE_ELEMENT, update),
