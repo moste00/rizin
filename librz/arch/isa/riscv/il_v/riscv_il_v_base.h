@@ -49,4 +49,21 @@ RzILOpBitVector *rvv_select_physical_register(int base, unsigned chunk_count,
 RzILOpEffect *rvv_commit_physical_register(int base, unsigned chunk_count,
 	const char *chunk_local, const char *value_local, ut32 xlen);
 
+/* Scalar and immediate element operands, truncated to the named width. */
+RzILOpBitVector *rvv_x_element_operand(RzAnalysis *analysis, cs_insn *insn,
+	unsigned operand_index, const char *width_varname);
+RzILOpBitVector *rvv_simm5_element_operand(cs_insn *insn,
+	unsigned operand_index, const char *width_varname);
+RzILOpBitVector *rvv_uimm5_element_operand(cs_insn *insn,
+	unsigned operand_index, const char *width_varname);
+
+/* Fixed-point CSR state, shared by the equal- and mixed-width lifters. */
+typedef struct {
+	RzILOpBitVector *value;
+	RzILOpEffect *set_vxsat;
+} RvvSaturatingResult;
+
+RzILOpBitVector *rvv_vxrm(RzAnalysis *analysis);
+RzILOpEffect *rvv_set_vxsat_if(RzAnalysis *analysis, RzILOpBool *saturated);
+
 #endif // RISCV_IL_V_BASE_H

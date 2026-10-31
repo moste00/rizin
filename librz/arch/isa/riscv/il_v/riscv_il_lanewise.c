@@ -618,7 +618,7 @@ static RzILOpEffect *rvv_mask_one_element_effect(bool masked, RzILOpEffect *lane
 	}
 	RzILOpBool *mask_enabled = NON_ZERO(LOGAND(
 		SHIFTR0(VARG("v0"), CAST(RVV_VLEN, IL_FALSE, VARL(RVV_ELEM_INDEX))),
-		rz_riscv_rvv_element_const(1)));
+		rvv_elements_const(1)));
 	return BRANCH(mask_enabled, lanewise_effect, NOP());
 }
 
