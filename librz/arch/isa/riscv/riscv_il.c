@@ -378,6 +378,8 @@ static const RiscvInstructionLifter riscv_lifters[] = {
 	USE_LIFTER(vwmaccsu_vv, VWMACCSU_VV),
 	USE_LIFTER(vnsrl_wv, VNSRL_WV),
 	USE_LIFTER(vnsra_wv, VNSRA_WV),
+	USE_LIFTER(vnclipu_wv, VNCLIPU_WV),
+	USE_LIFTER(vnclip_wv, VNCLIP_WV),
 	// integer vector-scalar and vector-immediate operations
 	USE_LIFTER(vadd_vx, VADD_VX),
 	USE_LIFTER(vadd_vi, VADD_VI),
@@ -446,6 +448,10 @@ static const RiscvInstructionLifter riscv_lifters[] = {
 	USE_LIFTER(vnsrl_wi, VNSRL_WI),
 	USE_LIFTER(vnsra_wx, VNSRA_WX),
 	USE_LIFTER(vnsra_wi, VNSRA_WI),
+	USE_LIFTER(vnclipu_wx, VNCLIPU_WX),
+	USE_LIFTER(vnclipu_wi, VNCLIPU_WI),
+	USE_LIFTER(vnclip_wx, VNCLIP_WX),
+	USE_LIFTER(vnclip_wi, VNCLIP_WI),
 	// integer extension
 	USE_LIFTER(vzext_vf2, VZEXT_VF2),
 	USE_LIFTER(vzext_vf4, VZEXT_VF4),
@@ -465,6 +471,8 @@ static const RiscvInstructionLifter riscv_lifters[] = {
 	USE_LIFTER(vmv2r_v, VMV2R_V),
 	USE_LIFTER(vmv4r_v, VMV4R_V),
 	USE_LIFTER(vmv8r_v, VMV8R_V),
+	USE_LIFTER(vmv_x_s, VMV_X_S),
+	USE_LIFTER(vmv_s_x, VMV_S_X),
 	// ---------------------------------- Privileged instructions ---------------------------------
 	USE_LIFTER(csrrw, CSRRW),
 	USE_LIFTER(csrrs, CSRRS),

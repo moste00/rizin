@@ -10,6 +10,63 @@
 #include <rz_types.h>
 
 /**
+ * \brief Builds a \p bits wide bitvector constant with every bit set.
+ *
+ * Up to 64 bits this is the same literal as rz_il_op_new_bitv_from_ut64(bits, -1),
+ * which only sets the low 64 bits of wider bitvectors.
+ */
+static RZ_OWN RzILOpBitVector *il_all_ones(ut32 bits) {
+	if (bits <= 64) {
+		return rz_il_op_new_bitv_from_ut64(bits, -1);
+	}
+	return rz_il_op_new_log_not(rz_il_op_new_bitv_from_ut64(bits, 0));
+}
+
+/**
+ * \brief Extracts \p length bits from \p start of \p value.
+ *
+ * Performed operation: ((value >> start) & (~0 >> (bits - length)));
+ *
+ * \param value The value to extract the bits from. It must be a bitvector of size \p bits.
+ * \param start The start index of the bits to extract. Passed bitvector can be of any width.
+ * \param length Number of bits to extract. Passed bitvector must be 32bits in size.
+ * \param bits Width of \p value and of the result.
+ *
+ * \return A \p bits wide bitvector with the extracted value, zero extended.
+ */
+RZ_API RZ_OWN RzILOpBitVector *rz_il_extract(RZ_OWN RzILOpBitVector *value, RZ_OWN RzILOpBitVector *start, RZ_OWN RzILOpBitVector *length, ut32 bits) {
+	rz_return_val_if_fail(value && start && length && bits, NULL);
+	RzILOpPure *shifted = rz_il_op_new_shiftr(rz_il_op_new_b0(), value, start);
+	RzILOpPure *unused_bits = rz_il_op_new_sub(rz_il_op_new_bitv_from_st64(32, bits), length);
+	RzILOpPure *field_mask = rz_il_op_new_shiftr(rz_il_op_new_b0(), il_all_ones(bits), unused_bits);
+	return rz_il_op_new_log_and(shifted, field_mask);
+}
+
+/**
+ * \brief Deposits \p fieldval in \p value. The \p fieldval is inserted at \p start until \p start + \p length.
+ *
+ * Performed operation: ((value & (~((~0 >> (bits - length)) << start))) | ((fieldval << start) & ((~0 >> (bits - length)) << start)));
+ *
+ * \param value The value to deposit \p fieldval into. It must be a bitvector of size \p bits.
+ * \param start The start index to deposit \p fieldval into. Passed bitvector can be of any width.
+ * \param length Number of bits to deposit. Passed bitvector must be 32bits in size.
+ * \param fieldval The bits to deposit into \p value. It must be a bitvector of size \p bits.
+ * \param bits Width of \p value, \p fieldval and the result.
+ *
+ * \return \p value where bits[start:length] are replaced with \p fieldval.
+ */
+RZ_API RZ_OWN RzILOpBitVector *rz_il_deposit(RZ_OWN RzILOpBitVector *value, RZ_OWN RzILOpBitVector *start, RZ_OWN RzILOpBitVector *length, RZ_OWN RzILOpBitVector *fieldval, ut32 bits) {
+	rz_return_val_if_fail(value && start && length && fieldval && bits, NULL);
+	RzILOpPure *unused_bits = rz_il_op_new_sub(rz_il_op_new_bitv_from_st64(32, bits), length);
+	RzILOpPure *low_mask = rz_il_op_new_shiftr(rz_il_op_new_b0(), il_all_ones(bits), unused_bits);
+	RzILOpPure *field_mask = rz_il_op_new_shiftl(rz_il_op_new_b0(), low_mask, start);
+	RzILOpPure *kept = rz_il_op_new_log_and(value, rz_il_op_new_log_not(field_mask));
+	RzILOpPure *placed = rz_il_op_new_shiftl(rz_il_op_new_b0(), fieldval, rz_il_op_pure_dup(start));
+	RzILOpPure *inserted = rz_il_op_new_log_and(placed, rz_il_op_pure_dup(field_mask));
+	return rz_il_op_new_log_or(kept, inserted);
+}
+
+/**
  * \brief Extracts \p length bits from \p start of \p value and returns them as U32.
  *
  * Performed operation: ((value >> start) & (~0U >> (0x20 - length)));
@@ -21,12 +78,7 @@
  * \return A 32bit wide bitvector with the extracted value.
  */
 RZ_API RZ_OWN RzILOpBitVector *rz_il_extract32(RZ_BORROW RzILOpBitVector *value, RZ_BORROW RzILOpBitVector *start, RZ_BORROW RzILOpBitVector *length) {
-	rz_return_val_if_fail(value && start && length, NULL);
-	RzILOpPure *op_RSHIFT_0 = rz_il_op_new_shiftr(rz_il_op_new_b0(), value, start);
-	RzILOpPure *op_SUB_4 = rz_il_op_new_sub(rz_il_op_new_bitv_from_st64(32, 0x20), length);
-	RzILOpPure *op_RSHIFT_5 = rz_il_op_new_shiftr(rz_il_op_new_b0(), rz_il_op_new_bitv_from_ut64(32, -1), op_SUB_4);
-	RzILOpPure *op_AND_6 = rz_il_op_new_log_and(op_RSHIFT_0, op_RSHIFT_5);
-	return op_AND_6;
+	return rz_il_extract(value, start, length, 32);
 }
 
 /**
@@ -41,12 +93,7 @@ RZ_API RZ_OWN RzILOpBitVector *rz_il_extract32(RZ_BORROW RzILOpBitVector *value,
  * \return A 64bit wide bitvector with the extracted value.
  */
 RZ_API RZ_OWN RzILOpBitVector *rz_il_extract64(RZ_BORROW RzILOpBitVector *value, RZ_BORROW RzILOpBitVector *start, RZ_BORROW RzILOpBitVector *length) {
-	rz_return_val_if_fail(value && start && length, NULL);
-	RzILOpPure *op_RSHIFT_0 = rz_il_op_new_shiftr(rz_il_op_new_b0(), value, start);
-	RzILOpPure *op_SUB_4 = rz_il_op_new_sub(rz_il_op_new_bitv_from_st64(32, 0x40), length);
-	RzILOpPure *op_RSHIFT_5 = rz_il_op_new_shiftr(rz_il_op_new_b0(), rz_il_op_new_bitv_from_ut64(64, -1), op_SUB_4);
-	RzILOpPure *op_AND_6 = rz_il_op_new_log_and(op_RSHIFT_0, op_RSHIFT_5);
-	return op_AND_6;
+	return rz_il_extract(value, start, length, 64);
 }
 
 /**
@@ -104,16 +151,7 @@ RZ_API RZ_OWN RzILOpBitVector *rz_il_sextract64(RZ_BORROW RzILOpBitVector *value
  * \return \p value where bits[start:length] are replaced with \p fieldval
  */
 RZ_API RZ_OWN RzILOpBitVector *rz_il_deposit64(RZ_BORROW RzILOpBitVector *value, RZ_BORROW RzILOpBitVector *start, RZ_BORROW RzILOpBitVector *length, RZ_BORROW RzILOpBitVector *fieldval) {
-	rz_return_val_if_fail(value && start && length && fieldval, NULL);
-	RzILOpPure *op_SUB_4 = rz_il_op_new_sub(rz_il_op_new_bitv_from_st64(32, 0x40), length);
-	RzILOpPure *op_RSHIFT_5 = rz_il_op_new_shiftr(rz_il_op_new_b0(), rz_il_op_new_bitv_from_ut64(64, -1), op_SUB_4);
-	RzILOpPure *op_LSHIFT_6 = rz_il_op_new_shiftl(rz_il_op_new_b0(), op_RSHIFT_5, start);
-	RzILOpPure *op_NOT_8 = rz_il_op_new_log_not(op_LSHIFT_6);
-	RzILOpPure *op_AND_9 = rz_il_op_new_log_and(value, op_NOT_8);
-	RzILOpPure *op_LSHIFT_10 = rz_il_op_new_shiftl(rz_il_op_new_b0(), fieldval, rz_il_op_pure_dup(start));
-	RzILOpPure *op_AND_11 = rz_il_op_new_log_and(op_LSHIFT_10, rz_il_op_pure_dup(op_LSHIFT_6));
-	RzILOpPure *op_OR_12 = rz_il_op_new_log_or(op_AND_9, op_AND_11);
-	return op_OR_12;
+	return rz_il_deposit(value, start, length, fieldval, 64);
 }
 
 /**
@@ -129,16 +167,7 @@ RZ_API RZ_OWN RzILOpBitVector *rz_il_deposit64(RZ_BORROW RzILOpBitVector *value,
  * \return \p value where bits[start:length] are replaced with \p fieldval.
  */
 RZ_API RZ_OWN RzILOpBitVector *rz_il_deposit32(RZ_BORROW RzILOpBitVector *value, RZ_BORROW RzILOpBitVector *start, RZ_BORROW RzILOpBitVector *length, RZ_BORROW RzILOpBitVector *fieldval) {
-	rz_return_val_if_fail(value && start && length && fieldval, NULL);
-	RzILOpPure *op_SUB_4 = rz_il_op_new_sub(rz_il_op_new_bitv_from_st64(32, 0x20), length);
-	RzILOpPure *op_RSHIFT_5 = rz_il_op_new_shiftr(rz_il_op_new_b0(), rz_il_op_new_bitv_from_ut64(32, -1), op_SUB_4);
-	RzILOpPure *op_LSHIFT_6 = rz_il_op_new_shiftl(rz_il_op_new_b0(), op_RSHIFT_5, start);
-	RzILOpPure *op_NOT_8 = rz_il_op_new_log_not(op_LSHIFT_6);
-	RzILOpPure *op_AND_9 = rz_il_op_new_log_and(value, op_NOT_8);
-	RzILOpPure *op_LSHIFT_10 = rz_il_op_new_shiftl(rz_il_op_new_b0(), fieldval, rz_il_op_pure_dup(start));
-	RzILOpPure *op_AND_11 = rz_il_op_new_log_and(op_LSHIFT_10, rz_il_op_pure_dup(op_LSHIFT_6));
-	RzILOpPure *op_OR_12 = rz_il_op_new_log_or(op_AND_9, op_AND_11);
-	return op_OR_12;
+	return rz_il_deposit(value, start, length, fieldval, 32);
 }
 
 /**

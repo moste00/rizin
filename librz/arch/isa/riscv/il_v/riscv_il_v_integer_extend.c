@@ -31,11 +31,11 @@ static RzILOpEffect *rvv_lift_integer_extend(RzAnalysis *analysis, cs_insn *insn
 		.masked = masked,
 	};
 	RzILOpBool *legal = rvv_layout_legal(&layout);
-	RzILOpBitVector *source_element = rz_riscv_rvv_extract_element(RVV_SRC1_PHYREG,
+	RzILOpBitVector *source_element = rvv_elements_extract(RVV_SRC1_PHYREG,
 		VARL(RVV_SMALL_EEW_BIT_OFFSET), RVV_SMALL_EEW);
-	RzILOpBitVector *result = rz_riscv_rvv_element_extend(source_element, RVV_SMALL_EEW, sign_extend);
+	RzILOpBitVector *result = rvv_elements_extend(source_element, RVV_SMALL_EEW, sign_extend);
 	RzILOpEffect *update = SETL(RVV_DST_PHYREG,
-		rz_riscv_rvv_deposit_element(RVV_DST_PHYREG, result, VARL(RVV_LARGE_EEW_BIT_OFFSET), RVV_LARGE_EEW));
+		rvv_elements_deposit(RVV_DST_PHYREG, result, VARL(RVV_LARGE_EEW_BIT_OFFSET), RVV_LARGE_EEW));
 	return BRANCH(legal,
 		foreach_vec_element_lanewise(analysis, &layout,
 			RVV_LANEWISE_EFFECT_ONE_ELEMENT, update),

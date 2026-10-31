@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "riscv_il_v_base.h"
+#include "riscv_il_v_element_processor.h"
+
+#include "analysis_private.h"
+#include "../riscv_il_base.h"
 
 #include <rz_il/rz_il_opbuilder_begin.h>
 
@@ -235,4 +239,39 @@ RzILOpBool *rvv_layout_legal(const RvvOperandLayout *layout) {
 		width_ok = AND(width_ok, ULE(rvv_vsew(layout->xlen), UN(3, 4 - max_shift)));
 	}
 	return AND(vtype_ok, AND(width_ok, choices));
+}
+
+/* RVV scalar integer operands are sign-extended from XLEN and then truncated
+ * to the operand EEW.  Keeping the upper container bits clear is important:
+ * the fixed RVV_VLEN-bit value is a storage convention, not a widened value. */
+RzILOpBitVector *rvv_x_element_operand(RzAnalysis *analysis, cs_insn *insn,
+	unsigned operand_index, const char *width_varname) {
+	RzILOpBitVector *value = riscv_il_get_reg(analysis->bits,
+		insn->detail->riscv.operands[operand_index].reg);
+	value = CAST(RVV_VLEN, MSB(DUP(value)), value);
+	return rvv_elements_mask_to_width(value, width_varname);
+}
+
+RzILOpBitVector *rvv_simm5_element_operand(cs_insn *insn,
+	unsigned operand_index, const char *width_varname) {
+	ut64 immediate = (ut64)insn->detail->riscv.operands[operand_index].imm & 0x1f;
+	RzILOpBitVector *value = UN(5, immediate);
+	value = CAST(RVV_VLEN, MSB(DUP(value)), value);
+	return rvv_elements_mask_to_width(value, width_varname);
+}
+
+RzILOpBitVector *rvv_uimm5_element_operand(cs_insn *insn,
+	unsigned operand_index, const char *width_varname) {
+	ut64 immediate = (ut64)insn->detail->riscv.operands[operand_index].imm & 0x1f;
+	return rvv_elements_mask_to_width(rvv_elements_const(immediate), width_varname);
+}
+
+/* vxrm occupies vcsr[2:1]: 0 RNU, 1 RNE, 2 RDN, 3 ROD. */
+RzILOpBitVector *rvv_vxrm(RzAnalysis *analysis) {
+	return CAST(2, IL_FALSE, SHIFTR0(VARG("vcsr"), UN(analysis->bits, 1)));
+}
+
+/* vxsat occupies vcsr[0]. */
+RzILOpEffect *rvv_set_vxsat_if(RzAnalysis *analysis, RzILOpBool *saturated) {
+	return BRANCH(saturated, SETG("vcsr", LOGOR(VARG("vcsr"), UN(analysis->bits, 1))), NOP());
 }
