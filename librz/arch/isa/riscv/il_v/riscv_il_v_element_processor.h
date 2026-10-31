@@ -7,6 +7,7 @@
 #include <rz_il/rz_il_opcodes.h>
 
 RzILOpBitVector *rvv_elements_const(ut64 value);
+RzILOpBitVector *rvv_elements_width(const char *width_varname);
 RzILOpBitVector *rvv_elements_mask_to_width(RzILOpBitVector *value, const char *width_varname);
 RzILOpBitVector *rvv_elements_sign_extend(RzILOpBitVector *value, const char *width_varname);
 RzILOpBitVector *rvv_elements_extend(RzILOpBitVector *value, const char *width_varname, bool sign);
@@ -17,6 +18,7 @@ RzILOpBitVector *rvv_elements_deposit(const char *destination, RzILOpBitVector *
 
 RzILOpBitVector *rvv_elements_add(RzILOpBitVector *a, RzILOpBitVector *b, const char *width_varname);
 RzILOpBitVector *rvv_elements_sub(RzILOpBitVector *a, RzILOpBitVector *b, const char *width_varname);
+RzILOpBitVector *rvv_elements_rsub(RzILOpBitVector *a, RzILOpBitVector *b, const char *width_varname);
 RzILOpBitVector *rvv_elements_and(RzILOpBitVector *a, RzILOpBitVector *b, const char *width_varname);
 RzILOpBitVector *rvv_elements_or(RzILOpBitVector *a, RzILOpBitVector *b, const char *width_varname);
 RzILOpBitVector *rvv_elements_xor(RzILOpBitVector *a, RzILOpBitVector *b, const char *width_varname);

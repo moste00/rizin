@@ -20,17 +20,16 @@ static RzILOpEffect *rvv_lift_vector_move(RzAnalysis *analysis, cs_insn *insn) {
 	int source = rvv_vreg_index(ri->operands[1].reg);
 
 	RvvOperandLayout layout = {
-		.xlen = analysis->bits,
 		.destination_base = vd,
 		.source1_base = source,
 		.source2_base = -1,
 	};
-	RzILOpBool *legal = rvv_layout_legal(&layout);
+	RzILOpBool *legal = rvv_layout_legal(&layout, analysis->bits);
 	// self-move optimizes to essentially nothing (but legality and zeroing vstart must be be done in all cases)
 	if (vd == source) {
-		return BRANCH(legal, SETG("vstart", UN(analysis->bits, 0)), NOP());
+		return BRANCH(legal, rvv_reset_vstart(analysis->bits), NOP());
 	}
-	RzILOpBitVector *all_ones = LOGNOT(UN(RVV_VLEN, 0));
+	RzILOpBitVector *all_ones = rz_il_all_ones(RVV_VLEN);
 	RzILOpBitVector *range_mask = LOGAND(
 		SHIFTR0(DUP(all_ones), SUB(UN(RVV_VLEN, RVV_VLEN), VARL(RVV_EFFECT_END_BIT))),
 		SHIFTL0(all_ones, VARL(RVV_EEW_BIT_OFFSET)));
@@ -39,10 +38,8 @@ static RzILOpEffect *rvv_lift_vector_move(RzAnalysis *analysis, cs_insn *insn) {
 			LOGAND(VARL(RVV_SRC1_PHYREG), VARL(RVV_RANGE_MASK))));
 	RzILOpEffect *effect = SEQ3(
 		SETL(RVV_EFFECT_END_BIT,
-			MUL(CAST(RVV_VLEN, IL_FALSE,
-				    SUB(ADD(VARL(RVV_EFFECT_END_ELEM), VARL(RVV_EEW_ELEMENTS_PER_PHYREG)),
-					    VARL(RVV_EEW_PHYREG_END_ELEM))),
-				CAST(RVV_VLEN, IL_FALSE, VARL(RVV_EEW)))),
+			rvv_element_bit_offset(RVV_EFFECT_END_ELEM, RVV_EEW_ELEMENTS_PER_PHYREG,
+				RVV_EEW_PHYREG_END_ELEM, RVV_EEW)),
 		SETL(RVV_RANGE_MASK, range_mask),
 		update);
 	return BRANCH(legal,

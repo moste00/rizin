@@ -23,7 +23,6 @@ typedef enum {
 } RvvOperandRole;
 
 typedef struct {
-	ut32 xlen;
 	int destination_base;
 	int destination_eew_shift;
 	int source1_base;
@@ -37,10 +36,18 @@ typedef struct {
 int rvv_vreg_index(uint32_t reg);
 bool rvv_has_mask_operand(const cs_riscv *ri, unsigned operand_count);
 RzILOpBool *rvv_or(RzILOpBool *a, RzILOpBool *b);
+RzILOpBitVector *rvv_vtype_vsew(RzILOpBitVector *vtype, ut32 xlen);
+RzILOpBitVector *rvv_vtype_vlmul(RzILOpBitVector *vtype);
 RzILOpBitVector *rvv_vsew(ut32 xlen);
+RzILOpBool *rvv_vtype_valid(ut32 xlen);
+RzILOpEffect *rvv_reset_vstart(ut32 xlen);
+RzILOpBitVector *rvv_elements_per_register(const char *eew_local, ut32 xlen);
 RvvLmulExponent rvv_lmul_exp(unsigned enc);
 bool is_valid_base_for_group(int base, int exp);
-RzILOpBool *rvv_layout_legal(const RvvOperandLayout *layout);
+int rvv_layout_shift(const RvvOperandLayout *layout, RvvOperandRole role);
+int rvv_layout_min_shift(const RvvOperandLayout *layout);
+int rvv_layout_max_shift(const RvvOperandLayout *layout);
+RzILOpBool *rvv_layout_legal(const RvvOperandLayout *layout, ut32 xlen);
 RzILOpBitVector *rvv_sew_xlen(ut32 xlen);
 RzILOpBitVector *rvv_eew_for_shift(ut32 xlen, int eew_shift);
 const char *rvv_vreg_name(unsigned reg);

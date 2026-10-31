@@ -862,6 +862,7 @@ RZ_API RZ_OWN RzILOpFloat *rz_il_op_new_frootn_dyn_rmode(RZ_NONNULL RzILOpBitVec
 RZ_API RZ_OWN RzILOpFloat *rz_il_op_new_fpown_dyn_rmode(RZ_NONNULL RzILOpBitVector *rmode, RZ_NONNULL RzILOpFloat *x, RZ_NONNULL RzILOpBitVector *n);
 RZ_API RZ_OWN RzILOpFloat *rz_il_op_new_fcompound_dyn_rmode(RZ_NONNULL RzILOpBitVector *rmode, RZ_NONNULL RzILOpFloat *x, RZ_NONNULL RzILOpBitVector *n);
 
+RZ_API RZ_OWN RzILOpBitVector *rz_il_all_ones(ut32 bits);
 RZ_API RZ_OWN RzILOpBitVector *rz_il_extract(RZ_OWN RzILOpBitVector *value, RZ_OWN RzILOpBitVector *start, RZ_OWN RzILOpBitVector *length, ut32 bits);
 RZ_API RZ_OWN RzILOpBitVector *rz_il_deposit(RZ_OWN RzILOpBitVector *value, RZ_OWN RzILOpBitVector *start, RZ_OWN RzILOpBitVector *length, RZ_OWN RzILOpBitVector *fieldval, ut32 bits);
 RZ_API RZ_OWN RzILOpBitVector *rz_il_extract32(RZ_BORROW RzILOpBitVector *value, RZ_BORROW RzILOpBitVector *start, RZ_BORROW RzILOpBitVector *length);

@@ -71,12 +71,35 @@ RzILOpBool *rvv_or(RzILOpBool *a, RzILOpBool *b) {
 	return a ? OR(a, b) : b;
 }
 
+/* vtype[5:3] and vtype[2:0] of a vtype value, e.g. one vset* is about to write. */
+RzILOpBitVector *rvv_vtype_vsew(RzILOpBitVector *vtype, ut32 xlen) {
+	return UNSIGNED(3, SHIFTR0(vtype, UN(xlen, 3)));
+}
+
+RzILOpBitVector *rvv_vtype_vlmul(RzILOpBitVector *vtype) {
+	return UNSIGNED(3, vtype);
+}
+
 RzILOpBitVector *rvv_vsew(ut32 xlen) {
-	return CAST(3, IL_FALSE, SHIFTR0(VARG("vtype"), UN(xlen, 3)));
+	return rvv_vtype_vsew(VARG("vtype"), xlen);
+}
+
+/* vill clear and SEW <= 64. */
+RzILOpBool *rvv_vtype_valid(ut32 xlen) {
+	return AND(INV(MSB(VARG("vtype"))), ULT(rvv_vsew(xlen), UN(3, 4)));
+}
+
+RzILOpEffect *rvv_reset_vstart(ut32 xlen) {
+	return SETG("vstart", UN(xlen, 0));
+}
+
+/* VLEN / EEW, for an EEW held in an XLEN-wide local. */
+RzILOpBitVector *rvv_elements_per_register(const char *eew_local, ut32 xlen) {
+	return DIV(UN(xlen, RVV_VLEN), VARL(eew_local));
 }
 
 RzILOpBitVector *rvv_sew_xlen(ut32 xlen) {
-	return SHIFTL0(UN(xlen, 8), CAST(xlen, IL_FALSE, rvv_vsew(xlen)));
+	return SHIFTL0(UN(xlen, 8), UNSIGNED(xlen, rvv_vsew(xlen)));
 }
 
 RzILOpBitVector *rvv_eew_for_shift(ut32 xlen, int eew_shift) {
@@ -112,10 +135,6 @@ RzILOpEffect *rvv_commit_physical_register(int base, unsigned chunk_count, const
 		result = SEQ2(result, BRANCH(EQ(VARL(chunk_local), UN(xlen, chunk)), commit, NOP()));
 	}
 	return result;
-}
-
-static RzILOpBitVector *rvv_vlmul(void) {
-	return CAST(3, IL_FALSE, VARG("vtype"));
 }
 
 RvvLmulExponent rvv_lmul_exp(unsigned enc) {
@@ -191,9 +210,31 @@ static bool rvv_source_layout_ok(const RvvOperandLayout *l, int lexp, int dregs,
 	return sexp >= 0 && source_base + sregs == l->destination_base + dregs; /* wide destination: high part */
 }
 
+int rvv_layout_shift(const RvvOperandLayout *layout, RvvOperandRole role) {
+	switch (role) {
+	case RVV_OPERAND_DST: return layout->destination_eew_shift;
+	case RVV_OPERAND_SRC1: return layout->source1_eew_shift;
+	case RVV_OPERAND_SRC2: return layout->source2_eew_shift;
+	default: rz_warn_if_reached(); return 0;
+	}
+}
+
+/* Every shift participates even when its base is negative. Such an operand
+ * may be a scalar embedded in the lane expression, and a zero shift also
+ * anchors SEW when all physical vector operands are wider than SEW. */
+int rvv_layout_min_shift(const RvvOperandLayout *layout) {
+	return RZ_MIN(layout->destination_eew_shift,
+		RZ_MIN(layout->source1_eew_shift, layout->source2_eew_shift));
+}
+
+int rvv_layout_max_shift(const RvvOperandLayout *layout) {
+	return RZ_MAX(layout->destination_eew_shift,
+		RZ_MAX(layout->source1_eew_shift, layout->source2_eew_shift));
+}
+
 /* Generate a runtime LMUL predicate after checking every static alignment,
  * range and overlap rule for each of the seven legal vlmul encodings. */
-RzILOpBool *rvv_layout_legal(const RvvOperandLayout *layout) {
+RzILOpBool *rvv_layout_legal(const RvvOperandLayout *layout, ut32 xlen) {
 	RzILOpBool *choices = NULL;
 	for (unsigned enc = 0; enc < 8; enc++) {
 		RvvLmulExponent lmul = rvv_lmul_exp(enc);
@@ -211,13 +252,13 @@ RzILOpBool *rvv_layout_legal(const RvvOperandLayout *layout) {
 			ok = false;
 		}
 		if (ok) {
-			choices = rvv_or(choices, EQ(rvv_vlmul(), UN(3, enc)));
+			choices = rvv_or(choices, EQ(rvv_vtype_vlmul(VARG("vtype")), UN(3, enc)));
 		}
 	}
 	if (!choices) {
 		choices = IL_FALSE;
 	}
-	RzILOpBool *vtype_ok = AND(INV(MSB(VARG("vtype"))), ULT(rvv_vsew(layout->xlen), UN(3, 4)));
+	RzILOpBool *vtype_ok = rvv_vtype_valid(xlen);
 	/* Every operand's actual EEW must remain in [8,128].  128 is used only as
 	 * the result/source of integer widening; individual instruction helpers
 	 * impose the tighter FP and memory limits. */
@@ -233,10 +274,10 @@ RzILOpBool *rvv_layout_legal(const RvvOperandLayout *layout) {
 	}
 	RzILOpBool *width_ok = IL_TRUE;
 	if (min_shift < 0) {
-		width_ok = AND(width_ok, UGE(rvv_vsew(layout->xlen), UN(3, -min_shift)));
+		width_ok = AND(width_ok, UGE(rvv_vsew(xlen), UN(3, -min_shift)));
 	}
 	if (max_shift > 0) {
-		width_ok = AND(width_ok, ULE(rvv_vsew(layout->xlen), UN(3, 4 - max_shift)));
+		width_ok = AND(width_ok, ULE(rvv_vsew(xlen), UN(3, 4 - max_shift)));
 	}
 	return AND(vtype_ok, AND(width_ok, choices));
 }
@@ -248,7 +289,7 @@ RzILOpBitVector *rvv_x_element_operand(RzAnalysis *analysis, cs_insn *insn,
 	unsigned operand_index, const char *width_varname) {
 	RzILOpBitVector *value = riscv_il_get_reg(analysis->bits,
 		insn->detail->riscv.operands[operand_index].reg);
-	value = CAST(RVV_VLEN, MSB(DUP(value)), value);
+	value = SIGNED(RVV_VLEN, value);
 	return rvv_elements_mask_to_width(value, width_varname);
 }
 
@@ -256,7 +297,7 @@ RzILOpBitVector *rvv_simm5_element_operand(cs_insn *insn,
 	unsigned operand_index, const char *width_varname) {
 	ut64 immediate = (ut64)insn->detail->riscv.operands[operand_index].imm & 0x1f;
 	RzILOpBitVector *value = UN(5, immediate);
-	value = CAST(RVV_VLEN, MSB(DUP(value)), value);
+	value = SIGNED(RVV_VLEN, value);
 	return rvv_elements_mask_to_width(value, width_varname);
 }
 
@@ -268,7 +309,7 @@ RzILOpBitVector *rvv_uimm5_element_operand(cs_insn *insn,
 
 /* vxrm occupies vcsr[2:1]: 0 RNU, 1 RNE, 2 RDN, 3 ROD. */
 RzILOpBitVector *rvv_vxrm(RzAnalysis *analysis) {
-	return CAST(2, IL_FALSE, SHIFTR0(VARG("vcsr"), UN(analysis->bits, 1)));
+	return UNSIGNED(2, SHIFTR0(VARG("vcsr"), UN(analysis->bits, 1)));
 }
 
 /* vxsat occupies vcsr[0]. */

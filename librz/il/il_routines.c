@@ -13,9 +13,9 @@
  * \brief Builds a \p bits wide bitvector constant with every bit set.
  *
  * Up to 64 bits this is the same literal as rz_il_op_new_bitv_from_ut64(bits, -1),
- * which only sets the low 64 bits of wider bitvectors.
+ * which only sets the low 64 bits of wider bitvectors. Wider ones are built as ~0.
  */
-static RZ_OWN RzILOpBitVector *il_all_ones(ut32 bits) {
+RZ_API RZ_OWN RzILOpBitVector *rz_il_all_ones(ut32 bits) {
 	if (bits <= 64) {
 		return rz_il_op_new_bitv_from_ut64(bits, -1);
 	}
@@ -38,7 +38,7 @@ RZ_API RZ_OWN RzILOpBitVector *rz_il_extract(RZ_OWN RzILOpBitVector *value, RZ_O
 	rz_return_val_if_fail(value && start && length && bits, NULL);
 	RzILOpPure *shifted = rz_il_op_new_shiftr(rz_il_op_new_b0(), value, start);
 	RzILOpPure *unused_bits = rz_il_op_new_sub(rz_il_op_new_bitv_from_st64(32, bits), length);
-	RzILOpPure *field_mask = rz_il_op_new_shiftr(rz_il_op_new_b0(), il_all_ones(bits), unused_bits);
+	RzILOpPure *field_mask = rz_il_op_new_shiftr(rz_il_op_new_b0(), rz_il_all_ones(bits), unused_bits);
 	return rz_il_op_new_log_and(shifted, field_mask);
 }
 
@@ -58,7 +58,7 @@ RZ_API RZ_OWN RzILOpBitVector *rz_il_extract(RZ_OWN RzILOpBitVector *value, RZ_O
 RZ_API RZ_OWN RzILOpBitVector *rz_il_deposit(RZ_OWN RzILOpBitVector *value, RZ_OWN RzILOpBitVector *start, RZ_OWN RzILOpBitVector *length, RZ_OWN RzILOpBitVector *fieldval, ut32 bits) {
 	rz_return_val_if_fail(value && start && length && fieldval && bits, NULL);
 	RzILOpPure *unused_bits = rz_il_op_new_sub(rz_il_op_new_bitv_from_st64(32, bits), length);
-	RzILOpPure *low_mask = rz_il_op_new_shiftr(rz_il_op_new_b0(), il_all_ones(bits), unused_bits);
+	RzILOpPure *low_mask = rz_il_op_new_shiftr(rz_il_op_new_b0(), rz_il_all_ones(bits), unused_bits);
 	RzILOpPure *field_mask = rz_il_op_new_shiftl(rz_il_op_new_b0(), low_mask, start);
 	RzILOpPure *kept = rz_il_op_new_log_and(value, rz_il_op_new_log_not(field_mask));
 	RzILOpPure *placed = rz_il_op_new_shiftl(rz_il_op_new_b0(), fieldval, rz_il_op_pure_dup(start));

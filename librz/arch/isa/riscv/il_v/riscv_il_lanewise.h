@@ -11,6 +11,13 @@ typedef enum {
 	RVV_LANEWISE_EFFECT_FULL_PHYREG,
 } RvvLanewiseEffectSize;
 
+/* Names of the engine locals holding one operand's element width and the bit
+ * offset of its current element within the operand's scratchpad register. */
+typedef struct {
+	const char *width;
+	const char *bit_offset;
+} RvvElementLocals;
+
 extern const char *const RVV_DST_PHYREG;
 extern const char *const RVV_EEW;
 extern const char *const RVV_EEW_BIT_OFFSET;
@@ -27,5 +34,10 @@ extern const char *const RVV_SRC2_PHYREG;
 RzILOpEffect *foreach_vec_element_lanewise(RzAnalysis *analysis,
 	const RvvOperandLayout *layout, RvvLanewiseEffectSize effect_size,
 	RzILOpEffect *lanewise_effect);
+RzILOpEffect *rvv_lift_elementwise(RzAnalysis *analysis, const RvvOperandLayout *layout,
+	RzILOpBitVector *value, RzILOpEffect *effect);
+RzILOpBitVector *rvv_element_bit_offset(const char *element, const char *elements_per_phyreg,
+	const char *phyreg_end_elem, const char *eew);
+RvvElementLocals rvv_layout_element_locals(const RvvOperandLayout *layout, RvvOperandRole role);
 
 #endif // RISCV_IL_LANEWISE_H
