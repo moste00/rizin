@@ -16,9 +16,10 @@
  * \file
  * Instructions that treat physical vector registers as raw bit strings: the
  * whole-register moves vmv<n>r.v, the mask-register logical instructions
- * vm<op>.mm, and the mask scans to a scalar, vcpop.m and vfirst.m. Neither iterates over register groups at a SEW-relative width,
- * so neither goes through the lanewise engine; element structure is used only
- * to compute which bits are written.
+ * vm<op>.mm, the mask scans to a scalar, vcpop.m and vfirst.m, and
+ * vmsbf.m/vmsif.m/vmsof.m. None iterates over register groups at a
+ * SEW-relative width, so none goes through the lanewise engine; element
+ * structure is used only to compute which bits are written.
  */
 
 static const char *const RVV_BIT_OFFSET = "_rvv_bit_offset";
@@ -181,8 +182,9 @@ DEFINE_RVV_LIFTER(vmxnor_mm, rvv_lift_mask_logical(analysis, insn, rvv_mask_xnor
 
 static const char *const RVV_RESULT = "_rvv_result";
 
-/* vcpop.m and vfirst.m raise an illegal-instruction exception when vstart != 0,
- * so vstart is already 0 whenever they execute and needs no reset. */
+/* vcpop.m, vfirst.m and vmsbf/vmsif/vmsof.m raise an illegal-instruction
+ * exception when vstart != 0, so vstart is already 0 whenever they execute and
+ * needs no reset. */
 static RzILOpBool *rvv_mask_scan_legal(ut32 xlen) {
 	return AND(rvv_vtype_valid(xlen), IS_ZERO(VARG("vstart")));
 }
@@ -235,3 +237,63 @@ static RzILOpEffect *rvv_find_first_set_bit(const char *vs2, bool masked, ut32 x
 
 DEFINE_RVV_LIFTER(vcpop_m, rvv_lift_mask_scan(analysis, insn, rvv_count_set_bits))
 DEFINE_RVV_LIFTER(vfirst_m, rvv_lift_mask_scan(analysis, insn, rvv_find_first_set_bit))
+
+/* ------------------------ set before / including / only first ------------------------ */
+
+static const char *const RVV_ACTIVE = "_rvv_active";
+static const char *const RVV_FIRST = "_rvv_first";
+
+/* Each op maps _rvv_first (only the first active set bit of vs2, or 0 when
+ * there is none) to the full result register; rvv_lift_mask_set_first keeps
+ * only its active bits. */
+typedef RzILOpBitVector *(*RvvSetFirstOp)(void);
+
+/* Bits below the first set bit; all ones when there is none (0 - 1). */
+static RzILOpBitVector *rvv_set_before_first(void) {
+	return SUB(VARL(RVV_FIRST), UN(RVV_VLEN, 1));
+}
+
+static RzILOpBitVector *rvv_set_including_first(void) {
+	return LOGOR(SUB(VARL(RVV_FIRST), UN(RVV_VLEN, 1)), VARL(RVV_FIRST));
+}
+
+static RzILOpBitVector *rvv_set_only_first(void) {
+	return VARL(RVV_FIRST);
+}
+
+/**
+ * vmsbf.m / vmsif.m / vmsof.m vd, vs2[, v0.t]. The state the spec carries
+ * across elements ("a set bit has been seen") reduces to the first active set
+ * bit, which s & -s isolates, so the whole instruction is one register-wide
+ * expression with no loop. Only active bits [0, vl) of vd are written;
+ * masked-off and tail bits are left undisturbed (both agnostic for a mask
+ * destination). vd overlapping vs2, or v0 when masked, is reserved; both are
+ * known at lift time. vstart must be 0, so it needs no reset.
+ */
+static RzILOpEffect *rvv_lift_mask_set_first(RzAnalysis *analysis, cs_insn *insn, RvvSetFirstOp op) {
+	cs_riscv *ri = &insn->detail->riscv;
+	int vd = rvv_vreg_index(ri->operands[0].reg);
+	int vs2 = rvv_vreg_index(ri->operands[1].reg);
+	bool masked = rvv_has_mask_operand(ri, 2);
+	if (vd == vs2 || (masked && vd == 0)) {
+		return NOP();
+	}
+	const char *dst = rvv_vreg_name(vd);
+	RzILOpBitVector *active = rvv_bit_range(UN(analysis->bits, 0), VARG("vl"));
+	if (masked) {
+		active = LOGAND(active, VARG("v0"));
+	}
+	RzILOpEffect *write = SETG(dst,
+		LOGOR(LOGAND(VARG(dst), LOGNOT(VARL(RVV_ACTIVE))),
+			LOGAND(op(), VARL(RVV_ACTIVE))));
+	return BRANCH(rvv_mask_scan_legal(analysis->bits),
+		SEQ4(SETL(RVV_ACTIVE, active),
+			SETL(RVV_FIRST, LOGAND(VARG(rvv_vreg_name(vs2)), VARL(RVV_ACTIVE))),
+			SETL(RVV_FIRST, LOGAND(VARL(RVV_FIRST), NEG(VARL(RVV_FIRST)))),
+			write),
+		NOP());
+}
+
+DEFINE_RVV_LIFTER(vmsbf_m, rvv_lift_mask_set_first(analysis, insn, rvv_set_before_first))
+DEFINE_RVV_LIFTER(vmsif_m, rvv_lift_mask_set_first(analysis, insn, rvv_set_including_first))
+DEFINE_RVV_LIFTER(vmsof_m, rvv_lift_mask_set_first(analysis, insn, rvv_set_only_first))

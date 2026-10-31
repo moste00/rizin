@@ -469,6 +469,7 @@ static const RiscvInstructionLifter riscv_lifters[] = {
 	USE_LIFTER(vmv_v_i, VMV_V_I),
 	// mask
 	USE_LIFTER(vid_v, VID_V),
+	USE_LIFTER(viota_m, VIOTA_M),
 	// v0 as data: carry, borrow or select
 	USE_LIFTER(vadc_vvm, VADC_VVM),
 	USE_LIFTER(vadc_vxm, VADC_VXM),
@@ -490,6 +491,10 @@ static const RiscvInstructionLifter riscv_lifters[] = {
 	// mask scans to a scalar
 	USE_LIFTER(vcpop_m, VCPOP_M),
 	USE_LIFTER(vfirst_m, VFIRST_M),
+	// set before / including / only first
+	USE_LIFTER(vmsbf_m, VMSBF_M),
+	USE_LIFTER(vmsif_m, VMSIF_M),
+	USE_LIFTER(vmsof_m, VMSOF_M),
 	// mask destination: compares, vmadc, vmsbc
 	USE_LIFTER(vmseq_vv, VMSEQ_VV),
 	USE_LIFTER(vmseq_vx, VMSEQ_VX),

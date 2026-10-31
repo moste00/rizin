@@ -289,6 +289,20 @@ RzILOpBool *rvv_layout_legal(const RvvOperandLayout *layout, ut32 xlen) {
 	return AND(vtype_ok, AND(width_ok, choices));
 }
 
+/* False exactly for the vlmul encodings under which the SEW-wide group at
+ * group_base contains the single register reg (e.g. a mask source that must
+ * not overlap the destination group). */
+RzILOpBool *rvv_group_excludes_register(int group_base, int reg) {
+	RzILOpBool *excludes = IL_TRUE;
+	for (unsigned enc = 0; enc < 8; enc++) {
+		RvvLmulExponent lmul = rvv_lmul_exp(enc);
+		if (lmul.valid && reg >= group_base && reg < group_base + rvv_regs_for_exp(lmul.value)) {
+			excludes = AND(excludes, INV(EQ(rvv_vtype_vlmul(VARG("vtype")), UN(3, enc))));
+		}
+	}
+	return excludes;
+}
+
 /* RVV scalar integer operands are sign-extended from XLEN and then truncated
  * to the operand EEW.  Keeping the upper container bits clear is important:
  * the fixed RVV_VLEN-bit value is a storage convention, not a widened value. */
