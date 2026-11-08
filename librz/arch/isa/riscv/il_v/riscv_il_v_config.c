@@ -12,14 +12,6 @@
 
 static const char *const RVV_CANDIDATE_VLMAX = "_rvv_candidate_vlmax";
 
-static RzILOpBitVector *rvv_vlmax(ut32 xlen, RzILOpBitVector *vtype) {
-	RzILOpBitVector *lmul = rvv_vtype_vlmul(DUP(vtype));
-	RzILOpBitVector *base = ITE(EQ(DUP(lmul), UN(3, 1)), UN(xlen, 128),
-		ITE(EQ(DUP(lmul), UN(3, 2)), UN(xlen, 256), ITE(EQ(DUP(lmul), UN(3, 3)), UN(xlen, 512), ITE(EQ(DUP(lmul), UN(3, 5)), UN(xlen, 8), ITE(EQ(DUP(lmul), UN(3, 6)), UN(xlen, 16), ITE(EQ(lmul, UN(3, 7)), UN(xlen, 32), UN(xlen, 64)))))));
-	RzILOpBitVector *vsew = rvv_vtype_vsew(vtype, xlen);
-	return SHIFTR0(base, UNSIGNED(xlen, vsew));
-}
-
 static RzILOpEffect *rvv_set_config(RzAnalysis *analysis, uint32_t rd,
 	RzILOpBitVector *avl, RzILOpBitVector *vtype, RzILOpBool *require_condition) {
 	RzILOpBool *legal_combinations = NULL;

@@ -30,6 +30,11 @@ typedef enum {
 	 * loaded once, one bit deposited per element, written back once.
 	 * destination_eew_shift is unused and must be 0. */
 	RVV_DESTINATION_MASK,
+	/* No vector destination in the loop: the caller owns vd and writes it
+	 * itself (reductions write vd[0] after the loop). vd is not paged,
+	 * initialized or committed, and has no alignment or overlap rule.
+	 * destination_base is unused (-1) and destination_eew_shift must be 0. */
+	RVV_DESTINATION_NONE,
 } RvvDestinationKind;
 
 typedef struct {
@@ -53,6 +58,7 @@ RzILOpBool *rvv_vtype_valid(ut32 xlen);
 RzILOpEffect *rvv_reset_vstart(ut32 xlen);
 RzILOpBitVector *rvv_elements_per_register(const char *eew_local, ut32 xlen);
 RvvLmulExponent rvv_lmul_exp(unsigned enc);
+int rvv_regs_for_exp(int exp);
 bool is_valid_base_for_group(int base, int exp);
 int rvv_layout_shift(const RvvOperandLayout *layout, RvvOperandRole role);
 int rvv_layout_min_shift(const RvvOperandLayout *layout);
@@ -61,6 +67,7 @@ RzILOpBool *rvv_group_excludes_register(int group_base, int reg);
 RzILOpBool *rvv_layout_legal(const RvvOperandLayout *layout, ut32 xlen);
 RzILOpBitVector *rvv_sew_xlen(ut32 xlen);
 RzILOpBitVector *rvv_eew_for_shift(ut32 xlen, int eew_shift);
+RzILOpBitVector *rvv_vlmax(ut32 xlen, RzILOpBitVector *vtype);
 const char *rvv_vreg_name(unsigned reg);
 RzILOpBitVector *rvv_select_physical_register(int base, unsigned chunk_count,
 	const char *chunk_local, ut32 xlen);

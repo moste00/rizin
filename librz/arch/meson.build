@@ -396,6 +396,8 @@ if capstone_dep.version() == 'next'
     'isa/riscv/il_v/riscv_il_v_mask_destination.c',
     'isa/riscv/il_v/riscv_il_v_whole_register.c',
     'isa/riscv/il_v/riscv_il_v_scalar_move.c',
+    'isa/riscv/il_v/riscv_il_v_reduction.c',
+    'isa/riscv/il_v/riscv_il_v_permutation.c',
     'isa/riscv/il_v/riscv_il_v_base.c',
     'isa/riscv/il_v/riscv_il_v_element_processor.c',
     'isa/riscv/il_v/riscv_il_lanewise.c',
