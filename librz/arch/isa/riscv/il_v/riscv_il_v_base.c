@@ -113,6 +113,15 @@ RzILOpBitVector *rvv_eew_for_shift(ut32 xlen, int eew_shift) {
 	return sew;
 }
 
+/* VLMAX = LMUL * VLEN / SEW under the vtype value vtype (owned). */
+RzILOpBitVector *rvv_vlmax(ut32 xlen, RzILOpBitVector *vtype) {
+	RzILOpBitVector *lmul = rvv_vtype_vlmul(DUP(vtype));
+	RzILOpBitVector *base = ITE(EQ(DUP(lmul), UN(3, 1)), UN(xlen, 128),
+		ITE(EQ(DUP(lmul), UN(3, 2)), UN(xlen, 256), ITE(EQ(DUP(lmul), UN(3, 3)), UN(xlen, 512), ITE(EQ(DUP(lmul), UN(3, 5)), UN(xlen, 8), ITE(EQ(DUP(lmul), UN(3, 6)), UN(xlen, 16), ITE(EQ(lmul, UN(3, 7)), UN(xlen, 32), UN(xlen, 64)))))));
+	RzILOpBitVector *vsew = rvv_vtype_vsew(vtype, xlen);
+	return SHIFTR0(base, UNSIGNED(xlen, vsew));
+}
+
 const char *rvv_vreg_name(unsigned reg) {
 	return rvv_vnames[reg];
 }
@@ -145,7 +154,7 @@ RvvLmulExponent rvv_lmul_exp(unsigned enc) {
 	return exps[enc & 7];
 }
 
-static int rvv_regs_for_exp(int exp) {
+int rvv_regs_for_exp(int exp) {
 	return exp <= 0 ? 1 : 1 << exp;
 }
 
@@ -172,6 +181,10 @@ static bool rvv_source_layout_ok(const RvvOperandLayout *l, int lexp, int dregs,
 	int sexp = lexp + source_eew_shift;
 	if (!is_valid_base_for_group(source_base, sexp)) {
 		return false;
+	}
+	if (l->destination_kind == RVV_DESTINATION_NONE) {
+		/* no destination group to overlap */
+		return true;
 	}
 	int sregs = rvv_regs_for_exp(sexp);
 	/*
@@ -242,20 +255,21 @@ RzILOpBool *rvv_layout_legal(const RvvOperandLayout *layout, ut32 xlen) {
 	RzILOpBool *choices = NULL;
 	for (unsigned enc = 0; enc < 8; enc++) {
 		RvvLmulExponent lmul = rvv_lmul_exp(enc);
-		bool mask_destination = layout->destination_kind == RVV_DESTINATION_MASK;
-		/* A mask destination is one register at any base. */
-		if (!lmul.valid || (!mask_destination && !is_valid_base_for_group(layout->destination_base, lmul.value + layout->destination_eew_shift))) {
+		bool group_destination = layout->destination_kind == RVV_DESTINATION_GROUP;
+		/* Only a destination group is aligned. A mask destination is one
+		 * register at any base; RVV_DESTINATION_NONE has no destination here. */
+		if (!lmul.valid || (group_destination && !is_valid_base_for_group(layout->destination_base, lmul.value + layout->destination_eew_shift))) {
 			continue;
 		}
 		int lexp = lmul.value;
 		int dexp = lexp + layout->destination_eew_shift;
-		int dregs = mask_destination ? 1 : rvv_regs_for_exp(dexp);
+		int dregs = group_destination ? rvv_regs_for_exp(dexp) : 1;
 		bool ok = rvv_source_layout_ok(layout, lexp, dregs,
 				  layout->source1_base, layout->source1_eew_shift) &&
 			rvv_source_layout_ok(layout, lexp, dregs,
 				layout->source2_base, layout->source2_eew_shift);
 		/* A masked instruction may write v0 only when it writes a mask value. */
-		if (layout->masked && !mask_destination && layout->destination_base == 0) {
+		if (layout->masked && group_destination && layout->destination_base == 0) {
 			ok = false;
 		}
 		if (ok) {

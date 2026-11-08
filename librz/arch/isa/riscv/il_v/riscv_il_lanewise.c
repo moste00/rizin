@@ -217,6 +217,16 @@ typedef struct {
  *   finalization:   vd = _rvv_dst_phyreg;                       (unconditional)
  * The sources and v0 are read from their pre-instruction values throughout,
  * because vd is written back only after the loop.
+ *
+ * No destination (RVV_DESTINATION_NONE, equal-EEW form only)
+ * ===========================================================
+ *
+ * The loop only streams the sources; the effect accumulates into locals and
+ * the caller writes vd itself after this tree (reductions). Relative to the
+ * equal-EEW form:
+ *   initialization: no _rvv_dst_phyreg
+ *   reload:         no commit and no destination select; only sources page
+ *   finalization:   nothing but vstart = 0;
  */
 
 /*
@@ -400,6 +410,7 @@ static void rvv_group_operand_by_eew(RvvLanewiseEEWInfo *info,
 /* Names of the locals foreach_vec_element_lanewise() defines for role's
  * element width and bit offset under this layout. */
 RvvElementLocals rvv_layout_element_locals(const RvvOperandLayout *layout, RvvOperandRole role) {
+	rz_warn_if_fail(role != RVV_OPERAND_DST || layout->destination_kind != RVV_DESTINATION_NONE);
 	if (role == RVV_OPERAND_DST && layout->destination_kind == RVV_DESTINATION_MASK) {
 		/* bit i of the single destination register */
 		return (RvvElementLocals){ RVV_MASK_EEW, RVV_ELEM_INDEX };
@@ -604,11 +615,21 @@ static RzILOpEffect *rvv_build_small_large_eew_phyreg_reload(RzAnalysis *analysi
  */
 static RzILOpEffect *rvv_build_equal_eew_initialization(RzAnalysis *analysis,
 	RvvDestinationKind destination_kind, int destination_base, int source1_base, int source2_base) {
-	RzILOpEffect *initialize_destination = destination_kind == RVV_DESTINATION_MASK
+	RzILOpEffect *initialize_destination;
+	switch (destination_kind) {
+	case RVV_DESTINATION_MASK:
 		// the mask destination is loaded once here and never paged
-		? SEQ2(SETL(RVV_MASK_EEW, UN(analysis->bits, 1)),
-			  SETL(RVV_DST_PHYREG, VARG(rvv_vreg_name(destination_base))))
-		: SETL(RVV_DST_PHYREG, UN(RVV_VLEN, 0));
+		initialize_destination = SEQ2(SETL(RVV_MASK_EEW, UN(analysis->bits, 1)),
+			SETL(RVV_DST_PHYREG, VARG(rvv_vreg_name(destination_base))));
+		break;
+	case RVV_DESTINATION_NONE:
+		// no destination scratchpad at all
+		initialize_destination = NOP();
+		break;
+	default:
+		initialize_destination = SETL(RVV_DST_PHYREG, UN(RVV_VLEN, 0));
+		break;
+	}
 	RzILOpEffect *initialize_source1 = rvv_initialize_source_phyreg(source1_base, RVV_SRC1_PHYREG);
 	RzILOpEffect *initialize_source2 = rvv_initialize_source_phyreg(source2_base, RVV_SRC2_PHYREG);
 
@@ -753,9 +774,17 @@ RzILOpEffect *foreach_vec_element_lanewise(RzAnalysis *analysis,
 	RzILOpEffect *body;
 	const char *destination_phyreg_index;
 	RzILOpEffect *final_commit = NULL;
-	if (layout->destination_kind == RVV_DESTINATION_MASK) {
+	switch (layout->destination_kind) {
+	case RVV_DESTINATION_MASK:
 		rz_warn_if_fail(eew_info.equal_eews);
 		final_commit = SETG(rvv_vreg_name(destination_base), VARL(RVV_DST_PHYREG));
+		break;
+	case RVV_DESTINATION_NONE:
+		rz_warn_if_fail(eew_info.equal_eews);
+		final_commit = NOP();
+		break;
+	default:
+		break;
 	}
 	if (eew_info.equal_eews) {
 		initialize = rvv_build_equal_eew_initialization(analysis, layout->destination_kind,
