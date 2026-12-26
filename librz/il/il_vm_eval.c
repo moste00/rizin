@@ -7,6 +7,7 @@
  */
 
 #include <rz_il/rz_il_vm.h>
+#include "il_pure.h"
 
 // Handler for core theory opcodes
 bool rz_il_handler_ite(RzILVM *vm, RzILOpPure *op, RZ_OUT RzILVal *out);
@@ -458,7 +459,7 @@ RZ_API RZ_NULLABLE RZ_OWN RzILVal *rz_il_evaluate_val(RZ_NONNULL RzILVM *vm, RZ_
  *            for bitvector and float results. Must not be used on failure.
  * \return true on success, false if an error occurred
  */
-RZ_API bool rz_il_evaluate_pure(RZ_NONNULL RzILVM *vm, RZ_NONNULL RzILOpPure *op, RZ_NONNULL RZ_OUT RzILVal *out) {
+RZ_IPI bool rz_il_evaluate_pure(RZ_NONNULL RzILVM *vm, RZ_NONNULL RzILOpPure *op, RZ_NONNULL RZ_OUT RzILVal *out) {
 	rz_return_val_if_fail(vm && op && out, false);
 	return eval_pure(vm, op, out);
 }

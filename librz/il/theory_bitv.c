@@ -255,7 +255,8 @@ bool rz_il_handler_div(RzILVM *vm, RzILOpBitVector *op, RZ_OUT RzILVal *out) {
 	RzBitVector *x = rz_il_evaluate_bitv(vm, op_div->x);
 	RzBitVector *y = rz_il_evaluate_bitv(vm, op_div->y);
 	RzBitVector *result = NULL;
-	if (x && y) {
+	// the lengths must be checked here, division by zero never reaches rz_bv_div_inplace()
+	if (x && y && x->len == y->len) {
 		if (rz_bv_is_zero_vector(y)) {
 			// all ones of y's length: y is ours, so reuse it
 			rz_bv_set_all(y, true);

@@ -13,6 +13,10 @@
 extern "C" {
 #endif
 
+/**
+ * Payload of an RzILVal, the valid member is given by RzILVal.type.
+ * Bitvectors and floats are owned pointers, bools are stored inline.
+ */
 typedef union {
 	RzBitVector *bv;
 	RzILBool b;

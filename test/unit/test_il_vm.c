@@ -561,6 +561,19 @@ static bool test_rzil_vm_op_repeat() {
 	mu_end;
 }
 
+static bool test_rzil_vm_op_repeat_invalid_condition() {
+	RzILVM *vm = rz_il_vm_new(0, 8, false, RZ_IL_EVENT_EXC_NONE);
+
+	// a condition that fails to evaluate is an error, not the end of the loop
+	RzILOpEffect *op = rz_il_op_new_repeat(rz_il_op_new_bitv_from_ut64(8, 0), rz_il_op_new_nop());
+	bool succ = rz_il_evaluate_effect(vm, op);
+	rz_il_op_effect_free(op);
+	mu_assert_false(succ, "repeat with a bitvector condition");
+
+	rz_il_vm_free(vm);
+	mu_end;
+}
+
 static void hook_test(RzILVM *vm, RzILOpEffect *op) {
 	rz_il_vm_set_global_var(vm, "myvar", rz_il_value_new_bitv(rz_bv_new_from_ut64(32, 0xc0ffee)));
 }
@@ -849,6 +862,112 @@ static bool test_rzil_vm_op_shiftl() {
 	mu_assert_eq(rz_bv_len(r), 16, "eval len");
 	mu_assert_eq(rz_bv_to_ut64(r), (uint16_t)(0xc0ff << 3) | (0xffff >> (16 - 3)), "eval val");
 	rz_bv_free(r);
+
+	rz_il_vm_free(vm);
+	mu_end;
+}
+
+static bool test_rzil_vm_op_mul_len() {
+	RzILVM *vm = rz_il_vm_new(0, 8, false, RZ_IL_EVENT_EXC_NONE);
+
+	// operands of different lengths are a type error, whichever one is longer
+	RzILOpBitVector *op = rz_il_op_new_mul(rz_il_op_new_bitv_from_ut64(8, 0x10), rz_il_op_new_bitv_from_ut64(16, 0x1234));
+	RzBitVector *r = rz_il_evaluate_bitv(vm, op);
+	rz_il_op_pure_free(op);
+	mu_assert_null(r, "mul of an 8-bit by a 16-bit vector");
+
+	op = rz_il_op_new_mul(rz_il_op_new_bitv_from_ut64(16, 0x1234), rz_il_op_new_bitv_from_ut64(8, 0x10));
+	r = rz_il_evaluate_bitv(vm, op);
+	rz_il_op_pure_free(op);
+	mu_assert_null(r, "mul of a 16-bit by an 8-bit vector");
+
+	rz_il_vm_free(vm);
+	mu_end;
+}
+
+static bool test_rzil_vm_op_div_mod_len() {
+	RzILVM *vm = rz_il_vm_new(0, 8, false, RZ_IL_EVENT_EXC_NONE);
+
+	const struct {
+		RzILOpBitVector *(*op_new)(RzILOpBitVector *x, RzILOpBitVector *y);
+		ut64 expect; ///< result of 0xd6 (-42 if signed) by 5 in 8 bits
+	} ops[] = {
+		{ rz_il_op_new_div, 0x2a },
+		{ rz_il_op_new_mod, 0x04 },
+		{ rz_il_op_new_sdiv, 0xf8 },
+		{ rz_il_op_new_smod, 0xfe },
+	};
+	for (size_t i = 0; i < RZ_ARRAY_SIZE(ops); i++) {
+		RzILOpBitVector *op = ops[i].op_new(rz_il_op_new_bitv_from_ut64(8, 0xd6), rz_il_op_new_bitv_from_ut64(8, 5));
+		RzBitVector *r = rz_il_evaluate_bitv(vm, op);
+		rz_il_op_pure_free(op);
+		mu_assert_notnull(r, "operands of the same length");
+		mu_assert_eq(rz_bv_len(r), 8, "result length");
+		mu_assert_eq(rz_bv_to_ut64(r), ops[i].expect, "result");
+		rz_bv_free(r);
+
+		// operands of different lengths are a type error, also if the divisor is zero
+		for (ut64 divisor = 0; divisor <= 5; divisor += 5) {
+			op = ops[i].op_new(rz_il_op_new_bitv_from_ut64(8, 0xd6), rz_il_op_new_bitv_from_ut64(16, divisor));
+			r = rz_il_evaluate_bitv(vm, op);
+			rz_il_op_pure_free(op);
+			mu_assert_null(r, "8-bit by a 16-bit vector");
+
+			op = ops[i].op_new(rz_il_op_new_bitv_from_ut64(16, 0xd6), rz_il_op_new_bitv_from_ut64(8, divisor));
+			r = rz_il_evaluate_bitv(vm, op);
+			rz_il_op_pure_free(op);
+			mu_assert_null(r, "16-bit by an 8-bit vector");
+		}
+	}
+	mu_assert_eq(rz_pvector_len(vm->events), 0, "no division by zero events for type errors");
+
+	rz_il_vm_free(vm);
+	mu_end;
+}
+
+static RzILOpBool *bool_const(bool b) {
+	return b ? rz_il_op_new_b1() : rz_il_op_new_b0();
+}
+
+static bool test_rzil_vm_op_bool() {
+	RzILVM *vm = rz_il_vm_new(0, 8, false, RZ_IL_EVENT_EXC_NONE);
+	RzILBool r;
+
+	// truth tables of the binary operations
+	for (int i = 0; i < 4; i++) {
+		bool x = i & 1;
+		bool y = i & 2;
+
+		RzILOpBool *op = rz_il_op_new_bool_and(bool_const(x), bool_const(y));
+		mu_assert_true(rz_il_evaluate_bool(vm, op, &r), "and eval");
+		mu_assert_eq(r, x && y, "and");
+		rz_il_op_pure_free(op);
+
+		op = rz_il_op_new_bool_or(bool_const(x), bool_const(y));
+		mu_assert_true(rz_il_evaluate_bool(vm, op, &r), "or eval");
+		mu_assert_eq(r, x || y, "or");
+		rz_il_op_pure_free(op);
+
+		op = rz_il_op_new_bool_xor(bool_const(x), bool_const(y));
+		mu_assert_true(rz_il_evaluate_bool(vm, op, &r), "xor eval");
+		mu_assert_eq(r, x != y, "xor");
+		rz_il_op_pure_free(op);
+	}
+
+	for (int i = 0; i < 2; i++) {
+		RzILOpBool *op = rz_il_op_new_bool_inv(bool_const(i));
+		mu_assert_true(rz_il_evaluate_bool(vm, op, &r), "inv eval");
+		mu_assert_eq(r, !i, "inv");
+		rz_il_op_pure_free(op);
+	}
+
+	// an op of another type is an error, also as an operand
+	RzILOpBitVector *bv = rz_il_op_new_bitv_from_ut64(8, 1);
+	mu_assert_false(rz_il_evaluate_bool(vm, bv, &r), "a bitvector is not a bool");
+	rz_il_op_pure_free(bv);
+	RzILOpBool *op = rz_il_op_new_bool_xor(rz_il_op_new_b1(), rz_il_op_new_bitv_from_ut64(8, 1));
+	mu_assert_false(rz_il_evaluate_bool(vm, op, &r), "xor with a bitvector operand");
+	rz_il_op_pure_free(op);
 
 	rz_il_vm_free(vm);
 	mu_end;
@@ -1653,6 +1772,7 @@ bool all_tests() {
 	mu_run_test(test_rzil_vm_op_goto_hook);
 	mu_run_test(test_rzil_vm_op_blk);
 	mu_run_test(test_rzil_vm_op_repeat);
+	mu_run_test(test_rzil_vm_op_repeat_invalid_condition);
 	mu_run_test(test_rzil_vm_op_load);
 	mu_run_test(test_rzil_vm_op_store);
 	mu_run_test(test_rzil_vm_op_loadw_le);
@@ -1662,6 +1782,9 @@ bool all_tests() {
 	mu_run_test(test_rzil_vm_op_append);
 	mu_run_test(test_rzil_vm_op_shiftr);
 	mu_run_test(test_rzil_vm_op_shiftl);
+	mu_run_test(test_rzil_vm_op_mul_len);
+	mu_run_test(test_rzil_vm_op_div_mod_len);
+	mu_run_test(test_rzil_vm_op_bool);
 	mu_run_test(test_rzil_vm_op_compare);
 	mu_run_test(test_rzil_vm_op_float);
 	mu_run_test(test_rzil_vm_op_fcast);

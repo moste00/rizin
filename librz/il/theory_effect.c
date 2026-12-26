@@ -103,19 +103,18 @@ bool rz_il_handler_repeat(RzILVM *vm, RzILOpEffect *op) {
 	rz_return_val_if_fail(vm && op, false);
 
 	RzILOpArgsRepeat *op_repeat = &op->op.repeat;
-	bool res = true;
-	RzILBool condition;
-	while (rz_il_evaluate_bool(vm, op_repeat->condition, &condition)) {
+	while (true) {
+		RzILBool condition;
+		if (!rz_il_evaluate_bool(vm, op_repeat->condition, &condition)) {
+			return false;
+		}
 		if (!condition) {
-			break;
+			return true;
 		}
 		if (!rz_il_evaluate_effect(vm, op_repeat->data_eff)) {
-			res = false;
-			break;
+			return false;
 		}
 	}
-
-	return res;
 }
 
 bool rz_il_handler_branch(RzILVM *vm, RzILOpEffect *op) {

@@ -6,6 +6,8 @@
 
 #include <rz_il/rz_il_vm.h>
 
+RZ_IPI bool rz_il_evaluate_pure(RZ_NONNULL RzILVM *vm, RZ_NONNULL RzILOpPure *op, RZ_NONNULL RZ_OUT RzILVal *out);
+
 /**
  * Helpers for pure op handlers (see RzILOpPureHandler) to write their result
  * into \p out and return whether they succeeded.
